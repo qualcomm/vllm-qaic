@@ -9,11 +9,13 @@
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from functools import cached_property
 from typing import Any, Protocol, cast
 
 import torch
 from packaging.version import Version as _Version
 from qwen_vl_utils import smart_resize
+from transformers import AutoProcessor
 from transformers import BatchFeature, TensorType
 from transformers import __version__ as _transformers_version
 from transformers.image_processing_utils import select_best_resolution
@@ -40,6 +42,12 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
+)
+from vllm.model_executor.models.cohere_asr import (
+    CohereASRDummyInputsBuilder,
+    CohereASRMultiModalProcessor,
+    CohereASRProcessingInfo,
+    CohereAsrForConditionalGeneration,
 )
 from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VLDummyInputsBuilder,
@@ -155,6 +163,49 @@ if not getattr(
     )
     Gemma4ForConditionalGeneration._qaic_memory_info_patch_installed = True
 
+
+class QaicCohereASRMultiModalProcessor(CohereASRMultiModalProcessor):
+    """Use Cohere's HF processor so QPC inputs match QEff export semantics."""
+
+    @cached_property
+    def _qaic_hf_processor(self):
+        model_config = self.info.ctx.model_config
+        return AutoProcessor.from_pretrained(
+            model_config.model,
+            revision=model_config.revision,
+            trust_remote_code=False,
+        )
+
+    def _call_hf_processor(
+        self,
+        prompt: str,
+        mm_data: Mapping[str, object],
+        mm_kwargs: Mapping[str, object],
+        tok_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        if not mm_data:
+            return super()._call_hf_processor(prompt, mm_data, mm_kwargs, tok_kwargs)
+
+        # vLLM builds the request-specific decoder control prefix separately.
+        # Run its processor only for prompt tokenization, then extract audio
+        # once with the native HF feature extractor used by QEff.
+        processed_outputs = super()._call_hf_processor(
+            prompt, {}, mm_kwargs, tok_kwargs
+        )
+
+        feature_extractor = self._qaic_hf_processor.feature_extractor
+        feature_extractor.max_audio_clip_s = self.info.get_hf_config().max_audio_clip_s
+        audio_outputs = feature_extractor(
+            mm_data["audios"],
+            sampling_rate=feature_extractor.sampling_rate,
+            return_tensors="pt",
+        )
+        input_features = audio_outputs["input_features"]
+        processed_outputs["input_features"] = input_features.transpose(
+            1, 2
+        ).contiguous()
+        processed_outputs["length"] = audio_outputs["attention_mask"].sum(dim=-1)
+        return processed_outputs
 
 class QaicGemma3MultiModalProcessor(Gemma3MultiModalProcessor):
     def _call_hf_processor(
@@ -789,6 +840,12 @@ def register_qaic_custom_mm_processor(model_type: str):
             Gemma4ProcessingInfo,
             Gemma4DummyInputsBuilder,
             Gemma4ForConditionalGeneration,
+        ),
+        "cohere_asr": (
+            QaicCohereASRMultiModalProcessor,
+            CohereASRProcessingInfo,
+            CohereASRDummyInputsBuilder,
+            CohereAsrForConditionalGeneration,
         ),
     }
 
