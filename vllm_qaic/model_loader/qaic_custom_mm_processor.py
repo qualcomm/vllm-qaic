@@ -43,12 +43,6 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
 )
-from vllm.model_executor.models.cohere_asr import (
-    CohereASRDummyInputsBuilder,
-    CohereASRMultiModalProcessor,
-    CohereASRProcessingInfo,
-    CohereAsrForConditionalGeneration,
-)
 from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VLDummyInputsBuilder,
     Qwen2_5_VLForConditionalGeneration,
@@ -799,6 +793,12 @@ class QaicQwen3_5MoeProcessingInfo(QaicQwen3VLProcessingInfo, Qwen3_5MoeProcessi
 
 def register_qaic_custom_mm_processor(model_type: str):
     MODEL_PROCESSOR_MAP = {
+        "cohere_asr": (
+            QaicCohereASRMultiModalProcessor,
+            CohereASRProcessingInfo,
+            CohereASRDummyInputsBuilder,
+            CohereAsrForConditionalGeneration,
+        ),
         "qwen2_5_vl": (
             QaicQwen2_5_VLMultiModalProcessor,
             QaicQwen2_5_VLProcessingInfo,
@@ -840,12 +840,6 @@ def register_qaic_custom_mm_processor(model_type: str):
             Gemma4ProcessingInfo,
             Gemma4DummyInputsBuilder,
             Gemma4ForConditionalGeneration,
-        ),
-        "cohere_asr": (
-            QaicCohereASRMultiModalProcessor,
-            CohereASRProcessingInfo,
-            CohereASRDummyInputsBuilder,
-            CohereAsrForConditionalGeneration,
         ),
     }
 
