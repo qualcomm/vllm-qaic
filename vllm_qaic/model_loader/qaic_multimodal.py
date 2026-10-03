@@ -140,19 +140,18 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
                     )
             self.decode_batch_inputs.update(self.default_mm_kwargs)
         elif self.config.model_type == "cohere_asr":
-            input_features_info = self.mm_input_info.get("input_features")
-            feature_lengths_info = self.mm_input_info.get("feature_lengths")
-            if input_features_info is None or feature_lengths_info is None:
-                raise ValueError(
-                    "Cohere ASR QPC must expose input_features and "
-                    "feature_lengths bindings."
-                )
-            decode_shape = input_features_info[0].copy()
+            input_features_shape, input_features_dtype = self.mm_input_info[
+                "input_features"
+            ]
+            feature_lengths_shape, feature_lengths_dtype = self.mm_input_info[
+                "feature_lengths"
+            ]
+            decode_shape = input_features_shape.copy()
             decode_shape[-1] = 1
             self.default_mm_kwargs = {
-                "input_features": np.zeros(decode_shape, dtype=input_features_info[1]),
+                "input_features": np.zeros(decode_shape, dtype=input_features_dtype),
                 "feature_lengths": np.ones(
-                    feature_lengths_info[0], dtype=feature_lengths_info[1]
+                    feature_lengths_shape, dtype=feature_lengths_dtype
                 ),
             }
             self.decode_batch_inputs.update(self.default_mm_kwargs)
@@ -409,53 +408,32 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         elif "input_features" in kwargs:
             assert isinstance(kwargs["input_features"], torch.Tensor)
             if self.config.model_type == "cohere_asr":
-                input_features_info = self.mm_input_info.get("input_features")
-                feature_lengths_info = self.mm_input_info.get("feature_lengths")
-                feature_lengths = kwargs.pop("length", None)
-                if (
-                    input_features_info is None
-                    or feature_lengths_info is None
-                    or feature_lengths is None
-                ):
-                    raise ValueError(
-                        "Cohere ASR requires input_features, length, and matching "
-                        "QPC bindings."
-                    )
                 input_features = self._to_np(kwargs["input_features"])
-                feature_lengths = self._to_np(feature_lengths)
-                target_features_shape, target_features_dtype = input_features_info
-                target_lengths_shape, target_lengths_dtype = feature_lengths_info
+                feature_lengths = self._to_np(kwargs.pop("length"))
+                target_features_shape, target_features_dtype = self.mm_input_info[
+                    "input_features"
+                ]
+                target_lengths_shape, target_lengths_dtype = self.mm_input_info[
+                    "feature_lengths"
+                ]
                 if input_features.ndim == len(target_features_shape) - 1:
                     input_features = np.expand_dims(input_features, axis=0)
-                if feature_lengths.ndim == 0:
-                    feature_lengths = feature_lengths.reshape(1)
-                if list(input_features.shape[:-1]) != target_features_shape[:-1]:
-                    raise ValueError(
-                        "Cohere ASR input feature shape does not match the QPC binding."
-                    )
                 if input_features.shape[-1] > target_features_shape[-1]:
                     raise ValueError(
-                        "Cohere ASR input feature length exceeds the QPC binding."
-                    )
-                if list(feature_lengths.shape) != target_lengths_shape:
-                    raise ValueError(
-                        "Cohere ASR feature_lengths shape does not match "
-                        "the QPC binding."
-                    )
-                if np.any(feature_lengths < 1) or np.any(
-                    feature_lengths > input_features.shape[-1]
-                ):
-                    raise ValueError(
-                        "Cohere ASR feature_lengths must describe the "
-                        "supplied input features."
+                        "Cohere ASR input feature length exceeds the QPC encoder "
+                        f"binding: got {input_features.shape[-1]}, maximum is "
+                        f"{target_features_shape[-1]}."
                     )
                 padded_features = np.zeros(
                     target_features_shape, dtype=target_features_dtype
                 )
                 padded_features[..., : input_features.shape[-1]] = input_features
                 kwargs["input_features"] = padded_features
-                kwargs["feature_lengths"] = feature_lengths.astype(
-                    target_lengths_dtype, copy=False
+                kwargs["feature_lengths"] = feature_lengths.reshape(
+                    target_lengths_shape
+                ).astype(
+                    target_lengths_dtype,
+                    copy=False,
                 )
             else:
                 input_features_shape = self.mm_input_info["input_features"][0]
