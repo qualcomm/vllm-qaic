@@ -1793,8 +1793,12 @@ class QaicModelRunnerAoT(GPUModelRunner):
             scheduler_output.total_num_scheduled_tokens,
         )
 
-        if getattr(self.model, "dflash_requires_replay", False):
-            self.model.commit_dflash_prefix(valid_sampled_token_ids[: self.num_decodes])
+        if getattr(self.model, "dflash_hybrid", False):
+            self.model.queue_dflash_prefix(
+                valid_sampled_token_ids
+                if self.is_kv_consumer
+                else valid_sampled_token_ids[: self.num_decodes]
+            )
 
         # DFlash: advance DLM KV cache for prefilled requests every step, even when
         # decode drafting is skipped (e.g. sequence too long for the drafter).
@@ -1927,6 +1931,8 @@ class QaicModelRunnerAoT(GPUModelRunner):
             )
             # Own this data before the connector releases the shared-memory buffers.
             hidden[0, :remaining] = received
+            if getattr(self.model, "dflash_hybrid", False):
+                hidden[0, remaining - 1] = self._tlm_hidden_buf[row, 0]
             chunks.extend(
                 hidden[:, start : start + chunk_size]
                 for start in range(0, padded_length, chunk_size)
@@ -2449,16 +2455,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
         """
         self.kv_cache_config = kv_cache_config
         if has_kv_transfer_group():
-<<<<<<< HEAD
             if self._uses_torch_view_kv_connector():
                 # use torch view kv cache as we are using Nixl/Mooncake
                 self.kv_cache_layers = self._build_torch_view_kv_caches(kv_cache_config)
                 get_kv_transfer_group().register_kv_caches(self.kv_cache_layers)
             else:
                 get_kv_transfer_group().register_kv_caches(self.kv_caches)
-=======
             connector = get_kv_transfer_group()
-            connector.register_kv_caches(self.kv_caches)
             if self.model.dflash_stream_prefill:
                 connector.register_dflash_stream(
                     self.kv_cache_info,
@@ -2467,7 +2470,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 )
                 if self.is_kv_producer:
                     self.model.publish_dflash_chunk = connector.publish_dflash_chunk
->>>>>>> faba3cb (Support DFlash disaggregation with pipelined prefill and batching)
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
