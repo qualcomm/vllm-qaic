@@ -552,7 +552,8 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 "draft_override_qaic_config"
             )
             if _draft_override is not None:
-                _draft_override = dict(_draft_override)
+                # Copy so draft-only options do not modify the parent config.
+                _draft_override = _draft_override.copy()
                 if spec_cfg.use_dflash() and (
                     self.vllm_config.additional_config.get("override_qaic_config") or {}
                 ).get("compile_only"):
@@ -1393,12 +1394,12 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 padding_mask = decode_input_ids == -1
                 if self.speculative_config.use_dflash():
                     # Token-table padding may contain rejected or previous-request IDs.
-                    padding_mask |= self.query_pos.np[
-                        : self.num_decode_tokens
-                    ] >= np.repeat(
-                        self.signal_num_scheduled_tokens[: self.num_decodes],  # type: ignore[index]
-                        self.active_k + 1,
-                    )
+                    query_positions = self.query_pos.np[: self.num_decode_tokens]
+                    scheduled_tokens = self.signal_num_scheduled_tokens[  # type: ignore[index]
+                        : self.num_decodes
+                    ]
+                    decode_limits = np.repeat(scheduled_tokens, self.active_k + 1)
+                    padding_mask |= query_positions >= decode_limits
                 decode_positions[..., padding_mask] = -1
 
             # prefill arrays
@@ -1519,7 +1520,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 tlm_prefill_hidden_chunks = None
                 if _dflash_prefill:
                     _n_chunks = self.model.num_prefill_chunks(prefill_cum_sum)
-                    _hidden_size = self.model.dflash_hidden_size
+                    _hidden_size = self.model.tlm_hidden_size
                     _pfl = self.model.prefill_seq_len
                     # Must match the QPC's hidden_states binding dtype (float16 for
                     # mxfp6/mxint8 models) or setData rejects the buffer.
@@ -1784,6 +1785,8 @@ class QaicModelRunnerAoT(GPUModelRunner):
         )
 
         if getattr(self.model, "dflash_hybrid", False):
+            # Acceptance is now known: stage the inputs to commit during the
+            # next verification call, without running the target a second time.
             self.model.queue_dflash_prefix(valid_sampled_token_ids[: self.num_decodes])
 
         # DFlash: advance DLM KV cache for prefilled requests every step, even when
@@ -1888,10 +1891,10 @@ class QaicModelRunnerAoT(GPUModelRunner):
         the TLM decode hidden states into it via the bound output."""
         # Public num_speculative_tokens is block_size - 1, so block_size = K + 1.
         block_size = self.speculative_config.num_speculative_tokens + 1
-        hidden_size = self.model.dflash_hidden_size
+        hidden_size = self.model.tlm_hidden_size
         decode_bsz = self.model.decode_bsz
         _hs_info = self.model.get_io_shape_and_dtype(
-            self.model.dflash_hidden_name, is_input=False
+            self.model.tlm_hidden_states_name, is_input=False
         )
         if _hs_info is None:
             raise ValueError("DFlash target QPC is missing projected hidden states.")
@@ -1909,7 +1912,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
     def load_model(self, *args, **kwargs) -> None:
         logger.info("Starting to load model %s...", self.model_config.model)
         time_before_load = time.perf_counter()
-        from vllm_qaic.model_loader.qaic import load_qaic_model
+        from vllm_qaic.model_loader.qaic import QaicCompilationComplete, load_qaic_model
 
         _has_draft_model = (
             self.speculative_config is not None
