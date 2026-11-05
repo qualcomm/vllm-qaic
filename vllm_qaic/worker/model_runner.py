@@ -1692,6 +1692,10 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 # page, which is not a batch row (e.g. page 1 with batch size 1).
                 decode_block_ids = np.arange(num_decode_rows, dtype=np.int64)
             if paged_kv:
+                # Match block-table rows to the decode inputs. A KV consumer runs
+                # every scheduled token through decode, including a request that
+                # vLLM's reorder puts in the short_extend bucket after a remote load.
+                num_decode_rows = decode_block_ids.shape[0]
                 decode_block_table: np.ndarray | None = self.block_table[
                     :num_decode_rows
                 ]
