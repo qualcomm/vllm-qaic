@@ -152,6 +152,7 @@ class QaicWorker(WorkerBase):
             return None
 
         tp_rank = get_tp_group().rank_in_group
+        # vLLM's NIXL side channel looks up handshake metadata by (pp_rank, tp_rank).
         return {(0, tp_rank): metadata}
 
     @torch.inference_mode()

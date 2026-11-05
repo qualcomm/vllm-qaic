@@ -449,6 +449,11 @@ class QaicPlatform(Platform):
     def get_supported_quantization(cls):
         return cls.supported_quantization
 
+    @classmethod
+    def discover_numa_topology(cls):
+        # vLLM's NIXL worker calls this; QAIC has no NUMA topology to report.
+        return []
+
     @property
     def supported_dtypes(self) -> list[torch.dtype]:
         # Read by ModelConfig to resolve dtype="auto", before
