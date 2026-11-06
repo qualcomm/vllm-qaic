@@ -11,7 +11,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from copy import deepcopy
 from dataclasses import dataclass
 from queue import Queue
 from typing import Any, cast
@@ -49,6 +48,7 @@ from vllm.v1.sample.sampler import Sampler
 
 from vllm_qaic.platform import AIC_HW_VERSION_AI200
 from vllm_qaic.utils.qaic_utils import (
+    DFLASH_MODEL_TYPES,
     DFLASH_VLM_MODEL_TYPES,
     _clean_config,
     compute_max_decode_tokens,
@@ -1509,6 +1509,11 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 def _derive_dflash_config(vllm_config) -> None:
     """Derive DFlash metadata into additional_config['dflash_cfg'] (idempotent)."""
     spec_config = vllm_config.speculative_config
+    model_type = spec_config.target_model_config.hf_config.model_type
+    if model_type not in DFLASH_MODEL_TYPES:
+        raise ValueError(
+            f"DFlash is not supported for target model type {model_type!r}."
+        )
     additional_config = vllm_config.additional_config
     if additional_config is None:
         additional_config = {}
@@ -1993,6 +1998,13 @@ def get_hf_model(
         # If tie_word_embeddings is not set correctly,
         # single QPC's output would be wrong
         hf_config.tie_word_embeddings = pretrained_hf_config.tie_word_embeddings
+    # Layer IDs request hidden-state extraction; the draft checkpoint selects
+    # DFlash's projection. Do not apply its loading policy to other SpD methods.
+    is_dflash_target = bool(
+        qaic_config
+        and qaic_config.get("target_layer_ids")
+        and qaic_config.get("dflash_dlm_repo")
+    )
     # For Gptoss models, vllm sets the quantization to gpt_oss_mxfp4 while qeff
     # needs mxfp4 quantization. Because of this mismatch, qeff do not adds MoE
     # weights to the graph and model generates garbage output
@@ -2041,24 +2053,6 @@ def get_hf_model(
         args["torch_dtype"] = torch.bfloat16
 
     model_type = "lora" if lora_config else "default"
-    # Layer IDs request hidden-state extraction; the draft checkpoint selects
-    # DFlash's projection. Do not apply its loading policy to other SpD methods.
-    is_dflash_target = bool(
-        qaic_config
-        and qaic_config.get("target_layer_ids")
-        and qaic_config.get("dflash_dlm_repo")
-    )
-    if hf_config.model_type == "gpt_oss" and is_dflash_target:
-        # Load target weights and the injected projection/norm in FP32 before
-        # QEfficient applies the selected export/compiler precision policy.
-        args["dtype"] = "float32"
-        if (getattr(hf_config, "quantization_config", None) or {}).get(
-            "quant_method"
-        ) == "gpt_oss_mxfp4":
-            # vLLM renames HF's MXFP4 quantizer; restore the name that the
-            # Transformers loader recognizes without mutating vLLM's config.
-            args["config"] = deepcopy(hf_config)
-            args["config"].quantization_config["quant_method"] = "mxfp4"
     if model_config.is_multimodal_model:
         if model_config.hf_config.model_type == "whisper":
             model_type = "speech"
@@ -2448,32 +2442,6 @@ def _get_qaic_compile_config(
             qaic_config["target_layer_ids"] = dflash_cfg["target_layer_ids"]
             qaic_config["dflash_dlm_repo"] = dflash_cfg["dlm_repo"]
             model_type = vllm_config.model_config.hf_config.model_type
-            # GPT-OSS/Qwen3.5 verification needs the multi-token prefill graph.
-            # prefill_only below selects that graph, not a disaggregated role.
-            if model_type == "gpt_oss":
-                cfg["qaic_config"] = qaic_config
-                block_size = int(dflash_cfg["block_size"])
-                sliding_window = vllm_config.model_config.hf_config.sliding_window
-                cfg["prefill_only"] = True
-                cfg["enable_chunking"] = True
-                cfg["use_onnx_subfunctions"] = False
-                # GPT-OSS defaults to single-token decode; the chunked prefill
-                # graph needs an explicit block-verification specialization.
-                cfg["specializations"] = [
-                    {
-                        "batch_size": batch,
-                        "full_batch_size": cfg.get("kv_cache_batch_size")
-                        or cfg["full_batch_size"],
-                        "seq_len": length,
-                        "ctx_len": cfg["ctx_len"],
-                        "sliding_window": sliding_window,
-                        "num_logits_to_keep": num_logits,
-                    }
-                    for batch, length, num_logits in (
-                        (1, cfg["prefill_seq_len"], 1),
-                        (cfg["full_batch_size"], block_size, block_size),
-                    )
-                ]
             if is_dflash_vlm:
                 # Export Gemma4 decoder blocks as subfunctions
                 # to avoid the slow flattened path with generated FP32 overrides.
@@ -2502,6 +2470,8 @@ def _get_qaic_compile_config(
                         "Qwen3.5 DFlash prefill_seq_len must be divisible by "
                         "block_size and >= 2 * block_size."
                     )
+                # Qwen3.5 verification uses the multi-token prefill graph;
+                # prefill_only selects that graph, not a disaggregated role.
                 cfg["prefill_only"] = True
                 if model_type == "qwen3_5_moe":
                     cfg["enable_chunking"] = True
