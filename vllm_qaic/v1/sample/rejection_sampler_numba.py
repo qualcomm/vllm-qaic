@@ -5,14 +5,14 @@
 
 """QAIC AOT rejection sampler: Numba replacement for the triton kernels.
 
-On AOT the upstream rejection sampler runs on the host.  Its four
-``@triton.jit`` kernels are module globals of
-``vllm.v1.sample.rejection_sampler`` looked up at call time, so ``install()``
-only replaces those globals with the bit-exact Numba ports from
-``vllm_qaic.v1.sample.numba_rejection_kernels``; the upstream call sites
-(``kernel[grid](...)``) are untouched.  No triton (triton-cpu) install is
-needed: without triton the upstream globals are uncallable placeholders, so
-``install()`` must run before the first speculative-decoding step.
+On AOT the upstream rejection sampler runs on the host.  ``install()``
+replaces the four ``*_kernel`` globals of ``vllm.v1.sample.rejection_sampler``
+(``KERNEL_NAMES``) with the bit-exact Numba ports from
+``vllm_qaic.v1.sample.numba_rejection_kernels``.  Since vLLM v0.30 the kernels
+are launched through dispatchers that capture the kernel at import, so the
+dispatchers (``DISPATCHER_NAMES``) are replaced too, with no-op
+``register_warmup()``.  No triton (triton-cpu) install is needed, but
+``install()`` must run before ``RejectionSampler`` is constructed.
 
 Debug-only instrumentation (adds per-launch overhead):
 
@@ -245,6 +245,140 @@ class _NumbaKernel:
         return f"<numba rejection kernel {self.__name__}>"
 
 
+# --------------------------------------------------------------------------
+# Dispatchers (upstream v0.30 ``_rejection_*`` / ``_expand`` signatures)
+# --------------------------------------------------------------------------
+# Each mirrors the grid and constexpr derivation of the matching upstream
+# dispatcher, then launches the current ``rs.<kernel>`` global.
+def _dispatch_expand(kernel, output, input, cu_num_tokens, replace_from, replace_to):
+    import vllm.v1.sample.rejection_sampler as rs
+
+    return kernel[(input.shape[0],)](
+        output,
+        input,
+        cu_num_tokens,
+        replace_from,
+        replace_to,
+        MAX_NUM_TOKENS=rs.MAX_SPEC_LEN,
+    )
+
+
+def _dispatch_greedy(
+    kernel,
+    output_token_ids,
+    cu_num_draft_tokens,
+    draft_token_ids,
+    target_argmax,
+    bonus_token_ids,
+    is_greedy,
+    max_spec_len,
+    uniform_probs,
+    synthetic_conditional_rates,
+):
+    return kernel[(output_token_ids.shape[0],)](
+        output_token_ids,
+        cu_num_draft_tokens,
+        draft_token_ids,
+        target_argmax,
+        bonus_token_ids,
+        is_greedy,
+        max_spec_len,
+        uniform_probs,
+        synthetic_conditional_rates,
+        SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+    )
+
+
+def _dispatch_random(
+    kernel,
+    output_token_ids,
+    cu_num_draft_tokens,
+    draft_token_ids,
+    draft_probs,
+    target_probs,
+    bonus_token_ids,
+    recovered_token_ids,
+    uniform_probs,
+    is_greedy,
+    max_spec_len,
+    synthetic_conditional_rates,
+):
+    return kernel[(output_token_ids.shape[0],)](
+        output_token_ids,
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        bonus_token_ids,
+        recovered_token_ids,
+        uniform_probs,
+        is_greedy,
+        max_spec_len,
+        target_probs.shape[1],
+        synthetic_conditional_rates,
+        NO_DRAFT_PROBS=draft_probs is None,
+        SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+    )
+
+
+def _dispatch_recovered(
+    kernel,
+    output_token_ids,
+    cu_num_draft_tokens,
+    draft_token_ids,
+    draft_probs,
+    target_probs,
+    inv_q,
+    *,
+    max_spec_len,
+):
+    grid = (cu_num_draft_tokens.shape[0], max_spec_len)
+    return kernel[grid](
+        output_token_ids,
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        inv_q,
+        target_probs.shape[1],
+        BLOCK_SIZE=8192,
+        NO_DRAFT_PROBS=draft_probs is None,
+        USE_FP64_GUMBEL=inv_q.dtype == torch.float64,
+    )
+
+
+class _NumbaDispatcher:
+    """Drop-in for an upstream ``triton_kernel_dispatcher_with_warmup``."""
+
+    def __init__(self, name: str, kernel_name: str, fn):
+        self.__name__ = name
+        self._kernel_name = kernel_name
+        self._fn = fn
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(self.kernel, *args, **kwargs)
+
+    def register_warmup(self, *args, **kwargs) -> None:
+        # Numba kernels are compiled by prewarm(); there is no Triton warm-up.
+        return None
+
+    @property
+    def kernel(self):
+        import vllm.v1.sample.rejection_sampler as rs
+
+        return getattr(rs, self._kernel_name)
+
+
+# Upstream v0.30 dispatcher -> (``*_kernel`` global it launches, dispatch fn).
+DISPATCHERS = {
+    "_expand": ("expand_kernel", _dispatch_expand),
+    "_rejection_greedy_sample": ("rejection_greedy_sample_kernel", _dispatch_greedy),
+    "_rejection_random_sample": ("rejection_random_sample_kernel", _dispatch_random),
+    "_sample_recovered_tokens": ("sample_recovered_tokens_kernel", _dispatch_recovered),
+}
+DISPATCHER_NAMES = tuple(DISPATCHERS)
+
+
 _NUMBA_FNS = {
     "expand_kernel": _expand,
     "rejection_greedy_sample_kernel": _greedy,
@@ -442,7 +576,14 @@ def install() -> str:
             f"numba version), but it could not be loaded: {e}"
         ) from e
 
-    _originals.update({n: getattr(rs, n) for n in KERNEL_NAMES})
+    missing = [n for n in DISPATCHER_NAMES if not hasattr(rs, n)]
+    if missing:
+        raise RuntimeError(
+            "QAIC AOT rejection sampler: vllm.v1.sample.rejection_sampler has no "
+            f"{missing}; this vllm-qaic release targets the vLLM v0.30 dispatcher "
+            "layout (see scripts/utility.sh VLLM_VERSION)."
+        )
+    _originals.update({n: getattr(rs, n) for n in KERNEL_NAMES + DISPATCHER_NAMES})
     kernels: dict[str, Any] = {n: _NumbaKernel(n, _NUMBA_FNS[n]) for n in KERNEL_NAMES}
     detail = ", ".join(f"{k}={v}" for k, v in info.items())
 
@@ -454,13 +595,15 @@ def install() -> str:
         detail += f", counters={instr.counters_dir}"
     for n, k in kernels.items():
         setattr(rs, n, k)
+    for n in DISPATCHER_NAMES:
+        setattr(rs, n, _NumbaDispatcher(n, *DISPATCHERS[n]))
     _installed = True
     logger.info("AOT rejection sampler backend: %s (%s)", NUMBA_IMPL, detail)
     return NUMBA_IMPL
 
 
 def uninstall() -> None:
-    """Restore the upstream kernels (tests only)."""
+    """Restore the upstream kernels and dispatchers (tests only)."""
     global _installed, _instrumentation, _original_forward
     if not _installed:
         return
