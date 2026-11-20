@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     VLLM_QAIC_MAX_CPU_THREADS: int | None = None
     VLLM_QAIC_MOS: int | None = None
     VLLM_QAIC_NUM_CORES: int | None = None
+    # Comma-separated QIDs for AoT single-QPC models (device_group), indexed
+    # within QAIC_VISIBLE_DEVICES; overrides additional_config.
+    VLLM_QAIC_QID: str | None = None
     VLLM_QAIC_QPC_PATH: str | None = None
     VLLM_TORCH_QAIC_PROFILER_DIR: str | None = None
     # Route the decoder paged-attention backend to vLLM's in-tree Triton
@@ -83,6 +86,7 @@ qaic_environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_QAIC_NUM_CORES": lambda: maybe_convert_int(
         os.getenv("VLLM_QAIC_NUM_CORES", None)
     ),
+    "VLLM_QAIC_QID": lambda: os.getenv("VLLM_QAIC_QID", None),
     "VLLM_QAIC_QPC_PATH": lambda: os.getenv("VLLM_QAIC_QPC_PATH", None),
     "VLLM_TORCH_QAIC_PROFILER_DIR": lambda: os.getenv(
         "VLLM_TORCH_QAIC_PROFILER_DIR", None
