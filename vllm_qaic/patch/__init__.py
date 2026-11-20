@@ -319,6 +319,17 @@
 #       Must be in place before EngineArgs.create_engine_config resolves
 #       defaults; QaicPlatform.pre_register_and_update imports this package at
 #       the start of create_engine_config, which is early enough.
+#   2. vllm.engine.arg_utils.EngineArgs.create_model_config
+#    Why:
+#       ModelConfig.__post_init__ resolves dtype="auto" from
+#       current_platform.supported_dtypes, and QAIC's supported dtypes depend
+#       on the AIC hardware version (AI100: no BF16, AI200: BF16). In AoT
+#       mode the device to query comes from additional_config["device_group"],
+#       but the platform only receives additional_config later, in
+#       check_and_update_config, after the dtype is already fixed.
+#    How:
+#       Wrap create_model_config to pass self.additional_config to
+#       QaicPlatform.set_engine_additional_config before building ModelConfig.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # =================
 
