@@ -424,9 +424,8 @@ class QaicQwen2VLImageProcessorFast(Qwen2VLImageProcessorFast):
         images are resized to one of the known resolutions compiled into the QPC.
         """
         # Resolve the resampling filter regardless of which name the base class uses.
-        interpolation = kwargs.pop("resample", None) or kwargs.pop(
-            "interpolation", None
-        )
+        filter_name = "resample" if "resample" in kwargs else "interpolation"
+        resize_kwargs = {filter_name: kwargs.pop(filter_name, None)}
         # Group images by size for batched resizing
         grouped_images, grouped_images_index = group_images_by_shape(
             images, disable_grouping=disable_grouping
