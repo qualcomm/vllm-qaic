@@ -352,7 +352,12 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 )
                 return pending_prefill_exec_queue
             else:
-                self._kv_handoff(batch_indices, kv_caches, penalty_token_ids)
+                self._kv_handoff(
+                    batch_indices,
+                    kv_caches,
+                    block_table=block_table,
+                    penalty_token_ids=penalty_token_ids,
+                )
         else:
             with lock:  # TODO: Re-evaluate if needed for MultiProcExecutor
                 if is_prompt:
@@ -784,11 +789,12 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
     def _kv_handoff(
         self,
-        batch_indices: list[int],
+        batch_indices: list[int] | np.ndarray,
         kv_caches: list[list[np.ndarray]],
+        block_table: np.ndarray | None = None,
         penalty_token_ids: list[tuple[list[int], list[int]]] | None = None,
     ):
-        decode_index = self.decode_execObj_idx
+        decode_index = self.decode_execObj_idx or 0
         if self.include_sampler:
             self._ods_handoff_buffers.clear()
         for row, bidx in enumerate(batch_indices):
@@ -819,27 +825,33 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                             buf, (buf.shape[0], target_heads) + buf.shape[2:]
                         )
 
-                # Update kv cache setDataWith
-                slicing_spec_handle = None
-                if resharded:
-                    # Rebuild the spec from each buffer's transformed shape.
-                    buf_dict = dict(
-                        zip(
-                            [name for name, _ in self.session.decode_buff_map],
-                            kv_caches[bidx],
-                            strict=True,
+                if block_table is not None:
+                    # Paged QPC: block_table[row] lists this request's physical pages.
+                    self._kv_handoff_paged(kv_caches[bidx], block_table[row])
+                else:
+                    # Update kv cache setDataWith
+                    slicing_spec_handle = None
+                    if resharded:
+                        # Rebuild the spec from each buffer's transformed shape.
+                        buf_dict = dict(
+                            zip(
+                                [name for name, _ in self.session.decode_buff_map],
+                                kv_caches[bidx],
+                                strict=True,
+                            )
                         )
+                        slicing_spec_handle = (
+                            self.session.build_slicing_spec_handle_from_buffers(
+                                buf_dict
+                            )
+                        )
+                    _ = self.session.set_data_for_kv_handoff(
+                        kv_caches[bidx],
+                        [("batch_index", bidx), ("ctx_start", 0)],
+                        self.session.decode_buff_map,
+                        self.decode_execObj_idx or 0,
+                        slicing_spec_handle=slicing_spec_handle,
                     )
-                    slicing_spec_handle = (
-                        self.session.build_slicing_spec_handle_from_buffers(buf_dict)
-                    )
-                _ = self.session.set_data_for_kv_handoff(
-                    kv_caches[bidx],
-                    [("batch_index", bidx), ("ctx_start", 0)],
-                    self.session.decode_buff_map,
-                    self.decode_execObj_idx or 0,
-                    slicing_spec_handle=slicing_spec_handle,
-                )
             if self.include_sampler and penalty_token_ids is not None:
                 # Rebuild this consumer slot's [full_batch_size, vocab] history:
                 # repetition includes prompt IDs; presence includes outputs only.
@@ -869,6 +881,31 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         buffer_name=name,
                     )
         return
+
+    def _kv_handoff_paged(
+        self,
+        kv_buffers: list[np.ndarray],
+        block_table_row: np.ndarray,
+    ) -> None:
+        """DMA one request's KV into the paged device pool, one DMA per page."""
+
+        pool_pages, _, block_size = self.kv_cache_info[0][0][:3]
+        seq_len = kv_buffers[0].shape[2]
+        pages = [int(p) for p in block_table_row if p >= 0]
+
+        for page_idx, phys_page in enumerate(pages):
+            lo = page_idx * block_size
+            hi = min(lo + block_size, seq_len)
+            # Contiguous copies: the runtime must not receive strided views.
+            page_buffers = [
+                np.ascontiguousarray(buf[:, :, lo:hi]) for buf in kv_buffers
+            ]
+            _ = self.session.set_data_for_kv_handoff(
+                page_buffers,
+                [("batch_index", phys_page), ("ctx_start", 0)],
+                self.session.decode_buff_map,
+                self.decode_execObj_idx or 0,
+            )
 
     def _run_pipeline_prefill(
         self,
