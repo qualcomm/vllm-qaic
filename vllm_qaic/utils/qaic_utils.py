@@ -5,16 +5,26 @@
 
 """Shared QAIC utilities used across vLLM"""
 
+from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import regex as re
-from enum import Enum
+
 from vllm_qaic.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
 
 logger = init_logger(__name__)
+
+
+class KVGranularity(Enum):
+    """Whether handoff transfers a context prefix or the complete state."""
+
+    PARTIAL = "PARTIAL"
+    FULL = "FULL"
 
 
 class KVCacheKind(Enum):
@@ -25,6 +35,56 @@ class KVCacheKind(Enum):
     LA_RECURRENT = "LA_RECURRENT"
     MSA = "MSA"
     INDEX = "INDEX"
+
+    @property
+    def granularity(self) -> KVGranularity:
+        if self in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
+            return KVGranularity.PARTIAL
+        return KVGranularity.FULL
+
+
+@dataclass(frozen=True)
+class KVCacheInfo:
+    """Per-binding KV metadata and its handoff transform policy."""
+
+    kv_kind: KVCacheKind
+    granularity: KVGranularity
+    transform_category: str | None
+
+    @staticmethod
+    def _t1(cache: np.ndarray, cp: int) -> np.ndarray:
+        if cache.ndim == 3:
+            cache = cache[:, None]
+        batch, heads, slots, features = cache.shape
+        padded_slots = -(-slots // cp) * cp
+        if padded_slots != slots:
+            cache = np.pad(cache, ((0, 0), (0, 0), (0, padded_slots - slots), (0, 0)))
+        grouped = cache.reshape(batch, heads, padded_slots // cp, cp, features)
+        rows = grouped.transpose(0, 3, 1, 2, 4)
+        return np.ascontiguousarray(
+            rows.reshape(batch, cp * heads, padded_slots // cp, features)
+        )
+
+    def apply(self, kv_shape: tuple, kv_type: Any, kv_size: int) -> tuple:
+        """Attach the transform policy to one QPC binding descriptor."""
+        return kv_shape, kv_type, kv_size, self
+
+    def native_shape(self, decode_shape: tuple, num_kv_heads: int) -> tuple:
+        if self.transform_category != "T1":
+            return tuple(decode_shape)
+        heads = 1 if self.kv_kind == KVCacheKind.INDEX else num_kv_heads
+        cp = 16 // heads
+        return (decode_shape[0], heads, decode_shape[2] * cp, decode_shape[3])
+
+    def transform(self, cache: np.ndarray, decode_shape: tuple) -> np.ndarray:
+        if self.transform_category is None or cache.size == 0:
+            return cache
+        if self.transform_category != "T1":
+            raise ValueError(f"Unsupported KV transform {self.transform_category!r}")
+        if cache.ndim == 4 and cache.shape[1] == decode_shape[1]:
+            return cache
+        heads = 1 if self.kv_kind == KVCacheKind.INDEX else cache.shape[1]
+        return self._t1(cache, 16 // heads)
 
 
 def compute_max_decode_tokens(
