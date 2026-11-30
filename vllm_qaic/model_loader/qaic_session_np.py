@@ -196,6 +196,22 @@ class QAICInferenceSession:
         self.binding_index_map = {
             binding.name: binding.index for binding in self.bindings
         }
+        logger.info(
+            "QPC input bindings: %s",
+            [
+                (binding.name, tuple(binding.dims), binding.type)
+                for binding in self.bindings
+                if binding.dir == aicapi.BUFFER_IO_TYPE_INPUT
+            ],
+        )
+        logger.info(
+            "QPC output bindings: %s",
+            [
+                (binding.name, tuple(binding.dims), binding.type)
+                for binding in self.bindings
+                if binding.dir == aicapi.BUFFER_IO_TYPE_OUTPUT
+            ],
+        )
 
         # Create and load Program
         prog_properties = qaicrt.QAicProgramProperties()
@@ -278,6 +294,9 @@ class QAICInferenceSession:
         if not self.decode_buff_map:
             for name, binding_index in self.prefill_buff_map:
                 self.kv_cache_info.append(self._make_kv_cache_info(name, binding_index))
+        logger.info("Decode KV bindings: %s", self.decode_buff_map)
+        logger.info("Prefill KV bindings: %s", self.prefill_buff_map)
+        logger.info("KV cache info: %s", self.kv_cache_info)
 
         # Hybrid KV detected if more than one KV shape found
         _num_kv_cache_info = len(set(self.kv_cache_info))
@@ -688,6 +707,8 @@ class QAICInferenceSession:
         index=0,
         slicing_spec_handle=None,
     ):
+        if len(kv_cache_buffers) == 0 and len(buff_map) == 0:
+            return kv_cache_buffers
         return self._set_data_with_slices(
             kv_cache_buffers,
             slicing_parameters,
