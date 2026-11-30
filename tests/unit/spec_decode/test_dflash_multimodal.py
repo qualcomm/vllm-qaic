@@ -13,7 +13,6 @@ import pytest
 
 from vllm_qaic.model_loader.qaic import UINT16_MAX, QaicCausalLM
 from vllm_qaic.model_loader.qaic_multimodal import QaicMultiModal
-from vllm_qaic.platform import QaicPlatform
 
 
 @pytest.mark.parametrize("nested_block_size", [False, True])
@@ -160,14 +159,6 @@ def test_simple_vlm_example(
     target.llm_engine.engine_core.shutdown.assert_called_once()
 
 
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
-def test_dflash_rejects_kv_transfer_before_config_mutation(role):
-    config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(kv_role=role),
-        speculative_config=SimpleNamespace(method="dflash"),
-    )
-    with pytest.raises(ValueError, match="without kv_transfer_config"):
-        QaicPlatform.check_and_update_config(config)
 
 
 def _vlm_model(model_type="qwen3_vl", missing_phase=None, batch_size=1):
@@ -210,6 +201,8 @@ def _vlm_model(model_type="qwen3_vl", missing_phase=None, batch_size=1):
         decode_batch_inputs=inputs,
         decode_batch_inputs_by_k={15: inputs},
         is_dflash_vlm=True,
+        disagg_serving_en=False,
+        disagg_producer_en=False,
         dflash_hybrid=hybrid,
         vocab_size=32,
         ctx_len=4096,
@@ -298,6 +291,29 @@ def test_vlm_batched_target_requires_cache_slot_input(model_type):
     model = _vlm_model(model_type, batch_size=2)
     model.session.input_names.remove("batch_index")
     with pytest.raises(ValueError, match="requires batch_index"):
+        QaicMultiModal._load_multimodal(model)
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3_vl", "gemma4"])
+@pytest.mark.parametrize("producer", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_vlm_disagg_requires_only_its_language_phase(model_type, producer, batch_size):
+    model = _vlm_model(model_type, "decode" if producer else "prefill", batch_size)
+    model.disagg_serving_en = True
+    model.disagg_producer_en = producer
+    QaicMultiModal._load_multimodal(model)
+    if model.dflash_hybrid:
+        assert model.default_mm_kwargs["cache_commit"].item() == 1
+        assert model.decode_batch_inputs["cache_commit"].item() == 0
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3_vl", "gemma4"])
+@pytest.mark.parametrize("producer", [False, True])
+def test_vlm_disagg_rejects_wrong_phase_qpc(model_type, producer):
+    model = _vlm_model(model_type, "prefill" if producer else "decode")
+    model.disagg_serving_en = True
+    model.disagg_producer_en = producer
+    with pytest.raises(ValueError, match="input shapes"):
         QaicMultiModal._load_multimodal(model)
 
 

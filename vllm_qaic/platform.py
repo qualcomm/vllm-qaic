@@ -419,8 +419,12 @@ class QaicPlatform(Platform):
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         spec_config = vllm_config.speculative_config
         is_dflash = spec_config is not None and spec_config.method == "dflash"
-        if vllm_config.kv_transfer_config and is_dflash:
-            raise ValueError("DFlash requires running without kv_transfer_config.")
+        if (
+            vllm_config.kv_transfer_config
+            and is_dflash
+            and vllm_config.cache_config.enable_prefix_caching
+        ):
+            raise ValueError("DFlash disaggregation requires enable_prefix_caching=False.")
         if _HAS_TRITON and not cls.is_aot:
             if "QAIC_NUM_CORES" not in os.environ:
                 os.environ.setdefault("QAIC_NUM_CORES", str(cls.get_num_cores()))
@@ -771,18 +775,43 @@ class QaicPlatform(Platform):
         )
 
         # Disaggregated prefill/decode is supported standalone for now
-        if vllm_config.kv_transfer_config:
+        if kv := vllm_config.kv_transfer_config:
             assert not vllm_config.lora_config, (
                 "LORA with Disaggregated serving not yet supported for QAIC backend"
             )
             assert (
                 not vllm_config.speculative_config
                 or vllm_config.speculative_config.method
-                in ["ngram", "draft_model", "suffix"]
+                in ["ngram", "draft_model", "suffix", "dflash"]
             ), (
-                "Only ngram, suffix, and draft_model based SPD types are "
+                "Only ngram, suffix, draft_model, and DFlash SPD types are "
                 "supported with Disaggregated serving for QAIC backend"
             )
+            if is_dflash:
+                model, sched, cfg = model_config, scheduler_config, override_qaic_config
+                hybrid_target = model.hf_config.model_type in {"qwen3_5", "qwen3_5_moe"}
+                if model.is_attention_free or (
+                    (model.is_moe or model.is_hybrid) and not hybrid_target
+                ):
+                    raise ValueError(
+                        "DFlash disaggregation requires dense attention or Qwen3.5."
+                    )
+                if sched.async_scheduling or kv.kv_connector != "QaicConnector":
+                    raise ValueError("DFlash needs synchronous QaicConnector.")
+                ccl_keys = (
+                    "ccl_enabled",
+                    "comp_ctx_lengths_prefill",
+                    "comp_ctx_lengths_decode",
+                )
+                if any(cfg.get(key) for key in ccl_keys):
+                    raise ValueError("DFlash disaggregation does not support CCL.")
+                stages = int(cfg.get("stages", 1))
+                if kv.kv_role == "kv_producer" and stages > 1:
+                    sched.max_num_batched_tokens = (
+                        min(model.max_model_len, cfg["prefill_seq_len"] * (stages + 1))
+                        + spec_config.max_num_new_slots_for_drafting
+                        * sched.max_num_seqs
+                    )
             assert not (
                 vllm_config.kv_transfer_config.kv_role != "kv_producer"
                 and vllm_config.cache_config.enable_prefix_caching

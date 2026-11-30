@@ -161,6 +161,12 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         decode_width = block_size * (2 if self.dflash_hybrid else 1)
         # Prefill stays per request; verification uses the full decode batch.
         required_shapes = {(1, self.prefill_seq_len), (self.decode_bsz, decode_width)}
+        if self.disagg_serving_en:
+            required_shapes = {
+                (1, self.prefill_seq_len)
+                if self.disagg_producer_en
+                else (self.decode_bsz, decode_width)
+            }
         if not required_shapes.issubset(map(tuple, input_shapes)):
             raise ValueError(f"QPC needs input shapes {sorted(required_shapes)}.")
         if self.decode_bsz > 1 and "batch_index" not in self.session.input_names:
@@ -211,7 +217,8 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             get_qwen35_target_seq_len,
         )
 
-        get_qwen35_target_seq_len(self.session, block_size)
+        if not self.disagg_producer_en:
+            get_qwen35_target_seq_len(self.session, block_size)
         if "cache_commit" not in self.session.input_names:
             raise ValueError("Qwen3.5 DFlash target QPC must expose cache_commit.")
         if self.default_mm_kwargs is None:

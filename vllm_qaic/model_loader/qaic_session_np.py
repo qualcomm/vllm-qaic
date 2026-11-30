@@ -5,6 +5,7 @@
 
 import json
 import os
+import re
 import sys
 from queue import Queue
 from typing import Any
@@ -317,7 +318,9 @@ class QAICInferenceSession:
 
     def _is_kv_cache_name(self, name: str) -> bool:
         if self.use_legacy_slicing_spec:
-            return name.startswith("past_key") or name.startswith("past_value")
+            return name.startswith(
+                ("past_key", "past_value", "conv_state", "recurrent_state")
+            )
         return VLLM_KV_CACHE_PREFIX in name
 
     def get_json_for_full_kv_cache_slicing(self):
@@ -328,15 +331,8 @@ class QAICInferenceSession:
             {"start": "ctx_start"},
             {"start": 0},
         ]
-        # Qwen3.5/Qwen3.6 recurrent (linear-attention) states are rank 4,
-        # but their last two dimensions are state dimensions rather than
-        # (context, head_size).  Do not apply ctx_start slicing to them.
-        _full_state_dim_spec = [
-            {"start": "batch_index"},
-            {"start": 0},
-            {"start": 0},
-            {"start": 0},
-        ]
+        # Linear-attention state axes are not token/context axes. Convolution
+        # buffers may be rank 3; recurrent buffers are rank 4.
         for binding in self.bindings:
             name = binding.name
             if self._is_kv_cache_name(name) and name.endswith("_RetainedState"):
@@ -346,11 +342,13 @@ class QAICInferenceSession:
                 if kv_kind == KVCacheKind.FA:
                     dimspec = _full_attn_dim_spec
                 else:
-                    dimspec = _full_state_dim_spec
+                    dimspec = [{"start": "batch_index"}] + [
+                        {"start": 0} for _ in binding.dims[1:]
+                    ]
 
                 buffer_specs.append(
                     {
-                        "Name": f"{base_name}.*",
+                        "Name": f"^{re.escape(base_name)}(_RetainedState)?$",
                         "ElemSize": size.itemsize,
                         "DimSpecs": dimspec,
                     }

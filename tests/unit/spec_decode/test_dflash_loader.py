@@ -126,6 +126,7 @@ def test_compile_only_builds_draft_before_exiting(monkeypatch, dflash, draft_err
         if dflash
         else None,
         drafter=draft,
+        is_kv_producer=False,
         num_spec_tokens=15 if dflash else 0,
     )
     error = (
@@ -136,7 +137,7 @@ def test_compile_only_builds_draft_before_exiting(monkeypatch, dflash, draft_err
     load.assert_called_once_with(
         runner.vllm_config,
         "target" if dflash else "default",
-        raise_on_compile_complete=True,
+        raise_on_compile_complete=not dflash,
     )
     assert not hasattr(runner, "model")
     assert draft.load_model.call_count == int(dflash)
