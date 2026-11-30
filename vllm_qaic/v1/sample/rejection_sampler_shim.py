@@ -17,10 +17,10 @@ float64, which the QAIC backend does not support
 (``RuntimeError: Unsupported datatype for QAIC: Double``).  This shim rebinds it
 to a float32 version.
 
-The kernels need the Qualcomm Triton wheel with ``qcom_hexagon_backend``; with
-it installed, upstream's own Triton detection sets ``HAS_TRITON``.  The platform
-checks this once at config time (``require_qualcomm_triton``), because a missing
-backend otherwise only surfaces at the first speculative step.
+The kernels need the Qualcomm Triton wheel with ``qcom_hexagon_backend``;
+``vllm_qaic.patch.patch_qaic_triton_import`` sets ``HAS_TRITON`` when it is
+present.  The platform checks ``HAS_TRITON`` once at config time, because a
+missing backend otherwise only surfaces at the first speculative step.
 """
 
 from __future__ import annotations
@@ -62,27 +62,6 @@ def generate_uniform_probs(
 
 
 _shim_installed = False
-
-
-def require_qualcomm_triton() -> None:
-    """Fail at config time if the Qualcomm Triton backend is missing.
-
-    Without it, upstream binds ``TritonPlaceholder`` and the rejection-sampler
-    kernels only fail at the first speculative step with an opaque error.
-    """
-    try:
-        from triton.backends import backends
-    except ImportError as exc:
-        raise RuntimeError(
-            "QAIC PYT rejection sampling requires Qualcomm Triton with "
-            "qcom_hexagon_backend, but triton is not importable. Install the "
-            "Qualcomm Triton wheel."
-        ) from exc
-    if "qcom_hexagon_backend" not in backends:
-        raise RuntimeError(
-            "QAIC PYT rejection sampling requires Qualcomm Triton with "
-            "qcom_hexagon_backend. Install the Qualcomm Triton wheel."
-        )
 
 
 def install() -> None:

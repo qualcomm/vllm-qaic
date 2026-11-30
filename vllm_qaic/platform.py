@@ -571,11 +571,17 @@ class QaicPlatform(Platform):
                         "use_fp64_gumbel is not supported with speculative "
                         "decoding in eager (PYT) mode: QAIC has no float64."
                     )
-                from vllm_qaic.v1.sample.rejection_sampler_shim import (
-                    require_qualcomm_triton,
-                )
+                # patch_qaic_triton_import (pre_register_and_update) sets
+                # HAS_TRITON only when the Qualcomm backend is present.
+                from vllm.triton_utils import HAS_TRITON
 
-                require_qualcomm_triton()
+                if not HAS_TRITON:
+                    raise RuntimeError(
+                        "Speculative decoding in eager (PYT) mode on QAIC "
+                        "requires Qualcomm Triton with qcom_hexagon_backend "
+                        "for the rejection-sampler kernels. Install the "
+                        "Qualcomm Triton wheel."
+                    )
             if scheduler_config.async_scheduling:
                 logger.warning_once(
                     "QAIC eager mode does not support async scheduling; "

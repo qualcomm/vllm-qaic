@@ -12,14 +12,16 @@ _MODEL = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 _CTX_LEN = 256
 _SEQ_LEN = 128
 _NUM_SPEC_TOKENS = 4
+_AOT_QUANT = "mxfp6"
+_AOT_KV_DTYPE = "mxint8"
 
 # Per-mode runner kwargs. AOT compiles an mxfp6 QPC over a 4-QID group; eager
 # runs fp16 on one QID (the native paged-attention kernel requires fp16).
 _MODE_RUNNER_KWARGS = {
     "aot": dict(
         decode_bsz=4,
-        quantization="mxfp6",
-        kv_dtype="mxint8",
+        quantization=_AOT_QUANT,
+        kv_dtype=_AOT_KV_DTYPE,
         override_qaic_config={
             "num_cores": 8,
             "prefill_seq_len": _SEQ_LEN,
@@ -114,8 +116,22 @@ def _spec_counter_deltas(before, after) -> tuple[int, int]:
 )
 @pytest.mark.qaic_test_config(
     {
-        "aot": dict(model_name=_MODEL, num_device_groups=1, device_group_size=4),
-        "eager": dict(model_name=_MODEL, num_device_groups=1, device_group_size=1),
+        "aot": dict(
+            model_name=_MODEL,
+            ctx_len=_CTX_LEN,
+            seq_len=_SEQ_LEN,
+            dtype=_AOT_QUANT,
+            kv_dtype=_AOT_KV_DTYPE,
+            num_device_groups=1,
+            device_group_size=4,
+        ),
+        "eager": dict(
+            model_name=_MODEL,
+            ctx_len=_CTX_LEN,
+            seq_len=_SEQ_LEN,
+            num_device_groups=1,
+            device_group_size=1,
+        ),
     }
 )
 @pytest.mark.parametrize(

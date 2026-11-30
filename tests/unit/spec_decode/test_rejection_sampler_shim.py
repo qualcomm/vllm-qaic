@@ -17,7 +17,7 @@ for the Triton-compiling tests::
         tests/unit/spec_decode/test_rejection_sampler_shim.py -v
 """
 
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -245,17 +245,6 @@ def test_install_rebinds_only_generate_uniform_probs(monkeypatch):
 
     install()  # idempotent
     assert rejection_sampler.generate_uniform_probs is shim.generate_uniform_probs
-
-
-def test_require_qualcomm_triton_reports_unavailable_backend(monkeypatch):
-    import vllm_qaic.v1.sample.rejection_sampler_shim as shim
-
-    triton_backends = ModuleType("triton.backends")
-    triton_backends.backends = {}
-    monkeypatch.setitem(__import__("sys").modules, "triton.backends", triton_backends)
-
-    with pytest.raises(RuntimeError, match="qcom_hexagon_backend"):
-        shim.require_qualcomm_triton()
 
 
 # ---------------------------------------------------------------------------
