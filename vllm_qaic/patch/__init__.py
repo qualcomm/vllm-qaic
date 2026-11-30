@@ -303,6 +303,23 @@
 #       Imported by QaicTritonGptOssMxfp4MoEMethod after triton_kernels is
 #       validated, when VLLM_QAIC_TRITON_FUSED_MOE selects GPT-OSS Triton.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#
+# ** 17. File: patch_engine_args.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. vllm.engine.arg_utils.EngineArgs.
+#        _set_default_chunked_prefill_and_prefix_caching_args
+#    Why:
+#       Upstream resolves an unset enable_prefix_caching (None) to True for
+#       decoder models. QAIC should keep prefix caching off unless the user
+#       enables it, for LLM()/EngineArgs as well as the CLI.
+#    How:
+#       Wrap the method: when enable_prefix_caching is None, set it to False
+#       before calling the original. Explicit True/False is left untouched.
+#    Note:
+#       Must be in place before EngineArgs.create_engine_config resolves
+#       defaults; QaicPlatform.pre_register_and_update imports this package at
+#       the start of create_engine_config, which is early enough.
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # =================
 
 # NOTE: patch_topk_topp_sampler must stay first; it rebinds a module-level
@@ -320,6 +337,7 @@ import vllm_qaic.patch.patch_gemma4_dtype  # noqa
 import vllm_qaic.patch.patch_fused_moe_activation  # noqa
 import vllm_qaic.patch.patch_fused_moe_sum  # noqa
 import vllm_qaic.patch.patch_fused_moe_align  # noqa
+import vllm_qaic.patch.patch_engine_args  # noqa
 
 import vllm_qaic.envs as qaic_envs
 
