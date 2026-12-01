@@ -199,8 +199,6 @@ class QaicPlatform(Platform):
         from vllm_qaic import patch  # noqa: F401
 
         if parser is not None:  # For synchronous vLLM engine
-            # disable prefix caching as QAIC backend plugin does not support it
-            parser.set_defaults(enable_prefix_caching=False)
             # add mxfp6 to quantization methods list
             quant_action = parser._option_string_actions.get("--quantization")
             if (
