@@ -5,10 +5,11 @@
 
 """Shared QAIC utilities used across vLLM"""
 
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import regex as re
-from enum import Enum
+
 from vllm_qaic.logger import init_logger
 
 if TYPE_CHECKING:
@@ -17,18 +18,18 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# Target architectures supported by the QAIC DFlash integration.
+# Gemma4 dense/MoE share "gemma4"; Qwen3.6 MoE uses "qwen3_5_moe".
+DFLASH_VLM_MODEL_TYPES = frozenset({"gemma4", "qwen3_vl", "qwen3_5", "qwen3_5_moe"})
+DFLASH_MODEL_TYPES = DFLASH_VLM_MODEL_TYPES | frozenset({"qwen3", "llama", "gpt_oss"})
+
+
 class KVCacheKind(Enum):
     """Simple enum class to store different type of kv$ supported on qaic"""
 
     FA = "FA"
     LA_CONV = "LA_CONV"
     LA_RECURRENT = "LA_RECURRENT"
-
-
-# Target architectures supported by the QAIC DFlash integration.
-# Gemma4 dense/MoE share "gemma4"; Qwen3.6 MoE uses "qwen3_5_moe".
-DFLASH_VLM_MODEL_TYPES = frozenset({"gemma4", "qwen3_vl", "qwen3_5", "qwen3_5_moe"})
-DFLASH_MODEL_TYPES = DFLASH_VLM_MODEL_TYPES | frozenset({"qwen3", "llama", "gpt_oss"})
 
 
 def compute_max_decode_tokens(

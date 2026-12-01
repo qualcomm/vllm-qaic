@@ -264,11 +264,11 @@ class ShmBuffer:
         # Use batch size 1 and keep other dims intact.
         return (1,) + kv_shape[1:]
 
-    def cleanup(self):
+    def cleanup(self, unlink: bool = True):
         if not self.cleanup_done:
             self.cleanup_done = True
             self.shared_memory.close()
-            if not self.is_creator:
+            if not self.is_creator and unlink:
                 self.shared_memory.unlink()
             del self.list_of_np_buff
             del self.shared_memory
@@ -322,7 +322,7 @@ class QaicKVCacheBank:
         self.MemBank[shm.name] = shm
         return shm.name, shm.list_of_np_buff
 
-    def release_Storage(self, name: str | None = None):
+    def release_Storage(self, name: str | None = None, unlink=True):
         """
         Release a shared memory (SHM) segment from the memory bank.
 
@@ -357,7 +357,7 @@ class QaicKVCacheBank:
         shm = self.MemBank[name]
         if shm.is_creator:
             resource_tracker.unregister(shm.shared_memory._name, "shared_memory")
-        shm.cleanup()
+        shm.cleanup(unlink=unlink)
         del self.MemBank[name]
 
     def cleanup(self):

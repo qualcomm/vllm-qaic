@@ -64,6 +64,7 @@ class QaicDFlashProposer:
         spec_config = draft_vllm_config.speculative_config
         # Public num_speculative_tokens is block_size - 1 (bonus token in slot 0).
         self.block_size: int = spec_config.num_speculative_tokens + 1
+        self.target_seq_len: int = self.block_size
         self.decode_bsz: int = draft_vllm_config.scheduler_config.max_num_seqs
 
         # Runner sets tlm_prefill_seq_len from the loaded TLM before load_model().
@@ -104,7 +105,39 @@ class QaicDFlashProposer:
         self._prefill_pending: list[dict] = []
 
     def load_model(self) -> None:
-        self.num_sub_blocks = self.tlm_prefill_seq_len // self.block_size
+        override = (self._draft_vllm_config.additional_config or {}).get(
+            "override_qaic_config"
+        ) or {}
+        requested_target_seq_len = (override.get("qaic_config") or {}).get(
+            "dflash_target_seq_len"
+        )
+        target_seq_len = (
+            self.tlm_prefill_seq_len
+            if requested_target_seq_len is None
+            else requested_target_seq_len
+        )
+        if (
+            type(target_seq_len) is not int
+            or target_seq_len < self.block_size
+            or target_seq_len % self.block_size
+            or self.tlm_prefill_seq_len <= 0
+            or self.tlm_prefill_seq_len % target_seq_len
+        ):
+            raise ValueError(
+                "DFlash DLM target length must be a multiple of block_size "
+                "and divide the TLM prefill length."
+            )
+        # Use the TLM width, not the draft's block-sized noise specialization.
+        # Keep an omitted override compatible with legacy block-width QPCs.
+        qaic_config = dict(override.get("qaic_config") or {})
+        if target_seq_len != self.block_size:
+            qaic_config["dflash_target_seq_len"] = target_seq_len
+        else:
+            qaic_config.pop("dflash_target_seq_len", None)
+        self._draft_vllm_config.additional_config = {
+            **(self._draft_vllm_config.additional_config or {}),
+            "override_qaic_config": {**override, "qaic_config": qaic_config},
+        }
         logger.info(
             "Loading DFlash DLM %s (block_size=%d, decode_bsz=%d, "
             "tlm_prefill_seq_len=%d, mask_token_id=%d) ...",
@@ -115,7 +148,7 @@ class QaicDFlashProposer:
             self.mask_token_id,
         )
         self.model = load_qaic_model(self._draft_vllm_config, "draft")
-        cache_shapes = [shape for shape, _, _ in self.model.kv_cache_info]
+        cache_shapes = [info[0] for info in self.model.kv_cache_info]
         if any(len(s) != 4 or s[2] <= 0 for s in cache_shapes):
             raise ValueError(
                 "DFlash DLM QPC requires rank-4 KV caches with positive capacity."
@@ -195,6 +228,8 @@ class QaicDFlashProposer:
         self._dlm_input_ids[:] = self._mask_row
         self._dlm_position_ids[:] = -1
         self._dlm_position_ids_target[:] = -1
+        if self.target_seq_len != self.block_size:
+            self._dlm_target_hidden.fill(0)
         self._dlm_batch_index[:] = -1
 
     def build_prefill_pending(
@@ -301,11 +336,11 @@ class QaicDFlashProposer:
 
         def _hidden_subblock(sub_start: int) -> np.ndarray:
             # A block never straddles a chunk boundary (tlm_prefill_seq_len is a
-            # multiple of block_size), so a sub-block lives in exactly one chunk.
+            # multiple of target_seq_len), so a sub-block lives in one chunk.
             chunk_of = sub_start // pfl
             within = sub_start - chunk_of * pfl
             return np.ascontiguousarray(
-                target_hidden[chunk_of][0, within : within + block_size, :]
+                target_hidden[chunk_of][0, within : within + target_seq_len, :]
             )
 
         def _run_dlm_one_subblock(
@@ -336,14 +371,15 @@ class QaicDFlashProposer:
             return self._dlm_logits_buf[active_slot]
 
         if not is_final_chunk:
-            n_sub = -(-n_tokens // block_size)  # ceil
+            n_sub = -(-n_tokens // target_seq_len)  # ceil
             for sub_i in range(n_sub):
-                sub_start = sub_i * block_size
-                sub_end = sub_start + block_size
+                sub_start = sub_i * target_seq_len
+                sub_end = sub_start + target_seq_len
+                noise_start = int(prefill_positions[min(sub_end, n_tokens) - 1]) + 1
                 _run_dlm_one_subblock(
                     _hidden_subblock(sub_start),
                     positions_padded[sub_start:sub_end],
-                    positions_padded[sub_start:sub_end] + block_size,
+                    np.arange(noise_start, noise_start + block_size, dtype=np.int64),
                     np.full((block_size,), self.mask_token_id, dtype=np.int64),
                 )
             st.position_counter = int(prefill_positions[n_tokens - 1])
@@ -358,17 +394,18 @@ class QaicDFlashProposer:
         )
 
         for sub_i in range(last_sub):
-            sub_start = sub_i * block_size
-            sub_end = sub_start + block_size
+            sub_start = sub_i * target_seq_len
+            sub_end = sub_start + target_seq_len
+            noise_start = int(prefill_positions[sub_end - 1]) + 1
             _run_dlm_one_subblock(
                 _hidden_subblock(sub_start),
                 positions_padded[sub_start:sub_end],
-                positions_padded[sub_start:sub_end] + block_size,
+                np.arange(noise_start, noise_start + block_size, dtype=np.int64),
                 np.full((block_size,), self.mask_token_id, dtype=np.int64),
             )
 
-        sub_start = last_sub * block_size
-        sub_end = sub_start + block_size
+        sub_start = last_sub * target_seq_len
+        sub_end = sub_start + target_seq_len
         target_hidden_slice = _hidden_subblock(sub_start)
         position_ids_target_row = positions_padded[sub_start:sub_end]
         # DLM writes its KV at the block_size positions after the last real token.
@@ -464,7 +501,7 @@ class QaicDFlashProposer:
                 dtype=np.int64,
             )
             row_pids_target[accepted_length + 1 :] = -1
-            position_ids_target[i] = row_pids_target
+            position_ids_target[i, :block_size] = row_pids_target
 
             position_ids[i] = np.arange(
                 st.position_counter + 1,
@@ -473,7 +510,7 @@ class QaicDFlashProposer:
             )
 
             input_ids[i, 0] = new_tlm_token
-            target_hidden_block[i] = target_hidden[i, :block_size, :]
+            target_hidden_block[i, :block_size] = target_hidden[i, :block_size, :]
             batch_index[i, 0] = int(batch_indices[i])
             active_slots.append(i)
 

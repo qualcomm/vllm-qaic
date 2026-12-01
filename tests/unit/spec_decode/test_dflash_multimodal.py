@@ -11,28 +11,38 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from vllm_qaic.model_loader.qaic import QaicCausalLM
+from vllm_qaic.model_loader.qaic import UINT16_MAX, QaicCausalLM
 from vllm_qaic.model_loader.qaic_multimodal import QaicMultiModal
-from vllm_qaic.platform_base import QaicPlatform
+from vllm_qaic.platform import QaicPlatform
 
 
 @pytest.mark.parametrize("nested_block_size", [False, True])
 @pytest.mark.parametrize("fail_generate", [False, True])
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3_vl"])
 @pytest.mark.parametrize("custom_options", [False, True])
+@pytest.mark.parametrize("dflash2", [False, True])
+@pytest.mark.parametrize("thinking", [None, "--enable-thinking", "--disable-thinking"])
 def test_simple_vlm_example(
-    monkeypatch, tmp_path, nested_block_size, fail_generate, model_type, custom_options
+    monkeypatch,
+    tmp_path,
+    nested_block_size,
+    fail_generate,
+    model_type,
+    custom_options,
+    dflash2,
+    thinking,
 ):
     from PIL import Image
 
     path = Path(__file__).resolve().parents[3] / "examples/qaic_spd_dflash_vlm.py"
     main = runpy.run_path(str(path))["main"]
     config = SimpleNamespace(
+        architectures=["DFlash2DraftModel"] if dflash2 else ["DFlashDraftModel"],
         **(
             {"dflash_config": {"block_size": 16}}
             if nested_block_size
             else {"block_size": 16}
-        )
+        ),
     )
     grid = np.array([[1, 28, 28]])
     processor = Mock(return_value={"image_grid_thw": grid})
@@ -85,8 +95,9 @@ def test_simple_vlm_example(
             "4",
             "--vision-cores",
             "4",
-            "--enable-thinking",
         ]
+    if thinking is not None:
+        argv.append(thinking)
     if fail_generate:
         target.generate.side_effect = RuntimeError("generation failed")
         with pytest.raises(RuntimeError, match="generation failed"):
@@ -108,9 +119,10 @@ def test_simple_vlm_example(
     ]
     assert target_config["max_num_seqs"] == 1
     assert target_config["speculative_config"]["num_speculative_tokens"] == 15
-    assert (
-        processor.apply_chat_template.call_args.kwargs["enable_thinking"]
-        is custom_options
+    assert processor.apply_chat_template.call_args.kwargs["enable_thinking"] is (
+        model_type in {"qwen3_5", "qwen3_5_moe"} and not dflash2
+        if thinking is None
+        else thinking == "--enable-thinking"
     )
     assert processor.apply_chat_template.call_args.kwargs["add_generation_prompt"]
     target_compile = target_config["additional_config"]["override_qaic_config"]
@@ -605,7 +617,7 @@ def test_shared_decode_without_hybrid(
         model.session.complete_inf.assert_called_once_with(17, is_prefill=False)
     np.testing.assert_array_equal(inputs["input_ids"][0], ids)
     np.testing.assert_array_equal(inputs["position_ids"][..., 0, :], positions)
-    np.testing.assert_array_equal(inputs["batch_index"], [[3], [-1]])
+    np.testing.assert_array_equal(inputs["batch_index"], [[3], [UINT16_MAX]])
     assert np.all(inputs["input_ids"][1] == -1)
     assert np.all(inputs["position_ids"][..., 1, :] == -1)
     assert inputs["logits"] is logits

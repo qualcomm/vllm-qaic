@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 from vllm_qaic.model_loader.qaic import (
     QaicCausalLM,
@@ -119,7 +120,9 @@ def test_compile_only_builds_draft_before_exiting(monkeypatch, dflash, draft_err
         vllm_config=SimpleNamespace(
             additional_config={"override_qaic_config": {"prefill_seq_len": 128}}
         ),
-        speculative_config=SimpleNamespace(use_dflash=lambda: dflash)
+        speculative_config=SimpleNamespace(
+            use_dflash=lambda: dflash, uses_draft_model=lambda: False
+        )
         if dflash
         else None,
         drafter=draft,
@@ -130,7 +133,11 @@ def test_compile_only_builds_draft_before_exiting(monkeypatch, dflash, draft_err
     )
     with pytest.raises(error):
         QaicModelRunnerAoT.load_model(runner)
-    load.assert_called_once_with(runner.vllm_config, "target" if dflash else "default")
+    load.assert_called_once_with(
+        runner.vllm_config,
+        "target" if dflash else "default",
+        raise_on_compile_complete=True,
+    )
     assert not hasattr(runner, "model")
     assert draft.load_model.call_count == int(dflash)
     assert draft.tlm_prefill_seq_len == (128 if dflash else 16)
@@ -161,6 +168,7 @@ def test_hf_loading_preserves_dtype_and_batching_options(
     hf_config = SimpleNamespace(model_type=model_type)
     config = SimpleNamespace(
         hf_config=hf_config,
+        dtype=torch.float16,
         model="target",
         trust_remote_code=False,
         revision=None,
@@ -277,6 +285,7 @@ def test_qwen35_loader_restores_native_config(monkeypatch, tmp_path, runner_type
     )
     config = SimpleNamespace(
         hf_config=compatibility,
+        dtype=torch.float16,
         model=str(tmp_path),
         trust_remote_code=False,
         revision=None,
@@ -330,6 +339,7 @@ def test_native_config_conversion_preserves_unrelated_registrations(
     monkeypatch.setattr(QEfficient.QEFFAutoModelForCausalLM, "from_pretrained", load)
     config = SimpleNamespace(
         hf_config=compatibility,
+        dtype=torch.float16,
         model=str(tmp_path),
         trust_remote_code=False,
         revision=None,
@@ -364,6 +374,7 @@ def test_shared_loader_preserves_dflash_architecture(
     monkeypatch.setattr(QEfficient.QEFFAutoModelForCausalLM, "from_pretrained", load)
     config = SimpleNamespace(
         hf_config=wrapped,
+        dtype=torch.float16,
         model=str(tmp_path),
         trust_remote_code=False,
         revision=None,

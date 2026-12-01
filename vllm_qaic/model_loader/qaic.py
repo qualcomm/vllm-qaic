@@ -11,6 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from queue import Queue
 from typing import Any, cast
@@ -191,6 +192,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             if vllm_config.speculative_config
             else None
         )
+        self.is_dflash_target = _method == "dflash"
         self.is_kv_consumer: bool = bool(
             vllm_config.kv_transfer_config
             and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
@@ -198,7 +200,6 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         _uses_variable_k = _method in ("ngram", "suffix") or (
             _method == "draft_model" and self.is_kv_consumer
         )
-        self.is_dflash_target = _method == "dflash"
         self.decode_ks: list[int] = (
             [0, self.num_spec_tokens]
             if _uses_variable_k and self.num_spec_tokens > 0
@@ -819,7 +820,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     if self.pending_prefill_batch_queues[0].empty():
                         self.pending_prefill_batch_queues.popleft()
                     eid = self.pending_prefill_batch_queues[0].get(timeout=120)
-                    self.complete_inf(eid, True, pipeline_prefill_en=True)
+                    self.complete_inf(eid, True)
                 # Submit Chunk to LRT Queue
                 exec_obj_idx = self.session.np_run_pipeline(
                     inputs=chunk_inputs,
@@ -838,7 +839,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 exec_obj_idx = pending_exec_queue.get(timeout=120)
                 if callback:
                     callback()
-                self.complete_inf(exec_obj_idx, True, pipeline_prefill_en=True)
+                self.complete_inf(exec_obj_idx, True)
         elif callback:
             # async path: free shm buffers, overlapping cleanup with device execution
             callback(self.stages)
@@ -1369,19 +1370,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     "position_ids": np.array([[0]]),
                 }
             if self.is_spec_decode_target_model:
-                # decode on this model has multiple tokens per batch (aka precode)
                 decode_single_inputs = dict(
                     input_ids=np.zeros((1, self.num_logits_to_keep), dtype=np.int64),
                     position_ids=np.full(
                         (1, self.num_logits_to_keep), -1, dtype=np.int64
-                    ),
-                )
-                decode_batch_inputs = dict(
-                    input_ids=np.zeros(
-                        (self.decode_bsz, self.num_logits_to_keep), dtype=np.int64
-                    ),
-                    position_ids=np.full(
-                        (self.decode_bsz, self.num_logits_to_keep), -1, dtype=np.int64
                     ),
                 )
             if "batch_index" in self.session.input_names:
@@ -1408,11 +1400,6 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 for _decode_inputs in self.decode_batch_inputs_by_k.values():
                     _decode_inputs.update(self.default_mm_kwargs)
             self.decode_batch_inputs = self.decode_batch_inputs_by_k[self.decode_ks[-1]]
-            # Keep decode_batch_inputs_by_k in sync: _run_decode reads from this
-            # map, so it must point at the rebuilt dict that carries the correct
-            # (MRoPE-aware) position_ids / batch_index / mm-kwargs shapes.
-            for _k in self.decode_batch_inputs_by_k:
-                self.decode_batch_inputs_by_k[_k] = self.decode_batch_inputs
         # TODO: Clean up
         # self._input_map_chg_needed = "decoder_input_ids" in self.session.input_names
         # # This is a hack for mapping names to qpc input,
@@ -1597,7 +1584,9 @@ def _derive_dflash_config(vllm_config) -> None:
 
 
 def load_qaic_model(
-    vllm_config: VllmConfig, speculative_model_type: str | None = None
+    vllm_config: VllmConfig,
+    speculative_model_type: str | None = None,
+    raise_on_compile_complete: bool = True,
 ) -> nn.Module:
     # DFlash: derive cross-checkpoint config before the draft build
     # clears speculative_config.
@@ -2219,14 +2208,14 @@ def _get_qaic_compile_config(
     # Number of kv cache blocks should be same as num_gpu_blocks, if CPL==blk_size
     kv_cache_batch_size = vllm_config.cache_config.num_cpu_blocks
     additional_config = vllm_config.additional_config or {}
-    is_kv_consumer = bool(
-        vllm_config.kv_transfer_config
-        and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
-    )
     dflash_cfg = additional_config.get("dflash_cfg")
     is_dflash_vlm = (
         dflash_cfg is not None
         and dflash_cfg.get("tlm_model_type") in DFLASH_VLM_MODEL_TYPES
+    )
+    is_kv_consumer = bool(
+        vllm_config.kv_transfer_config
+        and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
     )
     prefill_only = None
     # prefill_only options
@@ -2260,7 +2249,7 @@ def _get_qaic_compile_config(
         "mxfp6_matmul": mxfp6_en,
         "mxint8_kv_cache": mxint8_en,
         "num_speculative_tokens": None,
-        "aic_enable_depth_first": dflash_cfg is None,
+        "aic_enable_depth_first": not is_dflash_vlm,
         "mos": -1,
         "prefill_only": prefill_only,
         "compile_only": False,

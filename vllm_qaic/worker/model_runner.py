@@ -1583,7 +1583,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     lora_ids=decode_lora_ids,
                     dflash_decode_hidden_buf=getattr(self, "_tlm_hidden_buf", None),
                 )
-
         # mark the current request as finished with PrefillBank so that it's slots are
         # freed out of scheduler loop
         if self.prefill_bank is not None and kv_connector_output is not None:
@@ -1914,30 +1913,38 @@ class QaicModelRunnerAoT(GPUModelRunner):
         time_before_load = time.perf_counter()
         from vllm_qaic.model_loader.qaic import QaicCompilationComplete, load_qaic_model
 
-        _has_draft_model = (
-            self.speculative_config is not None
-            and self.speculative_config.uses_draft_model()
-            and self.drafter is not None
-        )
         has_dflash_draft = (
             self.speculative_config is not None
             and self.speculative_config.use_dflash()
+            and self.drafter is not None
+        )
+        _has_draft_model = (
+            self.speculative_config is not None
+            and self.speculative_config.uses_draft_model()
             and self.drafter is not None
         )
         with set_current_vllm_config(self.vllm_config):
             speculative_model_type = "default"
             if self.num_spec_tokens:
                 speculative_model_type = "target"
-            # When a draft model is present, defer the compile-only early
-            # exit until the drafter has also compiled (see
-            # QaicDraftModelProposer.load_model() below) -- otherwise the
-            # process exits after the target compiles and the draft's QPC
-            # never gets built.
-            self.model: nn.Module = load_qaic_model(
-                self.vllm_config,
-                speculative_model_type,
-                raise_on_compile_complete=not (_has_draft_model or has_dflash_draft),
-            )
+            try:
+                self.model: nn.Module = load_qaic_model(
+                    self.vllm_config,
+                    speculative_model_type,
+                    raise_on_compile_complete=not _has_draft_model,
+                )
+            except QaicCompilationComplete:
+                # Standalone compile-only runs also need both TLM and DLM QPCs.
+                # Finish the draft before propagating the target's early exit.
+                if has_dflash_draft and self.drafter is not None:
+                    target_config = self.vllm_config.additional_config[
+                        "override_qaic_config"
+                    ]
+                    self.drafter.tlm_prefill_seq_len = int(
+                        target_config["prefill_seq_len"]
+                    )
+                    self.drafter.load_model()
+                raise
             # Sync decode_ks from the loaded model: _decode_ks_from_session()
             # corrects it to the QPC's actual specializations (e.g. [0] for a
             # seq_len=1-only QPC, or [0, K] for a multi-spec QPC).  Without this

@@ -2,10 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause-Clear
 
 from copy import deepcopy
-import ast
 import os
-from pathlib import Path
-import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -16,79 +13,28 @@ import pytest
 from vllm_qaic.model_loader.qaic import _derive_dflash_config, _get_qaic_compile_config
 
 
-@pytest.fixture
-def native_dflash2_registry():
-    from vllm.model_executor.models.registry import _SPECULATIVE_DECODING_MODELS
-
-    if "DFlash2DraftModel" not in _SPECULATIVE_DECODING_MODELS:
-        pytest.skip("Requires the native vLLM registry patch in tools/patches.")
-
-
-def test_native_registry_patch(tmp_path):
-    from vllm.model_executor.models import registry
-
-    patch = shutil.which("patch")
-    if patch is None:
-        pytest.skip("The patch utility is required to validate the dependency patch.")
-    destination = tmp_path / "model_executor/models/registry.py"
-    destination.parent.mkdir(parents=True)
-    source = Path(registry.__file__).read_text()
-    source = (
-        "\n".join(
-            line for line in source.splitlines() if '"DFlash2DraftModel":' not in line
-        )
-        + "\n"
-    )
-    destination.write_text(source)
-    patch_file = (
-        Path(__file__).resolve().parents[3]
-        / "tools/patches/vllm-dflash2-registry.patch"
-    )
-    result = subprocess.run(
-        [patch, "--batch", "--forward", "-d", str(tmp_path), "-p2"],
-        input=patch_file.read_text(),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    module = ast.parse(destination.read_text())
-    assignment = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(t, ast.Name) and t.id == "_SPECULATIVE_DECODING_MODELS"
-            for t in node.targets
-        )
-    )
-    entries = ast.literal_eval(assignment.value)
-    assert entries["DFlash2DraftModel"] == entries["DFlashDraftModel"]
-
-
-def test_native_registry_shares_dflash_capabilities(native_dflash2_registry):
+def test_native_registry_contains_both_drafts():
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.registry import _SPECULATIVE_DECODING_MODELS
 
-    expected = ("qwen3_dflash", "DFlashQwen3ForCausalLM")
-    for architecture in ("DFlashDraftModel", "DFlash2DraftModel"):
-        assert _SPECULATIVE_DECODING_MODELS[architecture] == expected
-    assert (
-        ModelRegistry.models["DFlashDraftModel"]
-        == ModelRegistry.models["DFlash2DraftModel"]
-    )
+    for architecture, entry in {
+        "DFlashDraftModel": ("qwen3_dflash", "DFlashQwen3ForCausalLM"),
+        "DFlash2DraftModel": ("qwen3_dflash2", "DFlash2Qwen3ForCausalLM"),
+    }.items():
+        assert _SPECULATIVE_DECODING_MODELS[architecture] == entry
+        assert architecture in ModelRegistry.get_supported_archs()
 
 
-def test_native_registry_available_without_qaic_registration(native_dflash2_registry):
+def test_native_registry_available_without_qaic_registration():
     # A fresh interpreter must see both entries without platform hooks.
     code = """
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.registry import _SPECULATIVE_DECODING_MODELS
 for architecture in ("DFlashDraftModel", "DFlash2DraftModel"):
     assert architecture in ModelRegistry.get_supported_archs()
-    assert _SPECULATIVE_DECODING_MODELS[architecture] == (
-        "qwen3_dflash", "DFlashQwen3ForCausalLM"
-    )
+assert _SPECULATIVE_DECODING_MODELS["DFlash2DraftModel"] == (
+    "qwen3_dflash2", "DFlash2Qwen3ForCausalLM"
+)
 """
     result = subprocess.run(
         [sys.executable, "-c", code],

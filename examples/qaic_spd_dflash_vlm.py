@@ -31,7 +31,12 @@ def main(argv: list[str] | None = None) -> None:
         parser.add_argument(f"--{component}-qpc")
         parser.add_argument(f"--{component}-cores", type=int, default=8)
     thinking = parser.add_mutually_exclusive_group()
-    thinking.add_argument("--enable-thinking", action="store_true", default=False)
+    thinking.add_argument(
+        "--enable-thinking",
+        action="store_true",
+        default=None,
+        help="Override thinking (default: Qwen3.5-family DFlash on, DFlash2 off).",
+    )
     thinking.add_argument(
         "--disable-thinking", dest="enable_thinking", action="store_false"
     )
@@ -52,6 +57,14 @@ def main(argv: list[str] | None = None) -> None:
     vision_devices = [8, 9, 10, 11]
     target_config = AutoConfig.from_pretrained(tlm_repo)
     draft_config = AutoConfig.from_pretrained(dlm_repo)
+    if args.enable_thinking is None:
+        is_dflash2 = "DFlash2DraftModel" in (
+            getattr(draft_config, "architectures", None) or []
+        )
+        args.enable_thinking = (
+            target_config.model_type in {"qwen3_5", "qwen3_5_moe"} and not is_dflash2
+        )
+    print(f"Thinking: {args.enable_thinking}")
     block_size = (
         getattr(draft_config, "block_size", None)
         or draft_config.dflash_config["block_size"]

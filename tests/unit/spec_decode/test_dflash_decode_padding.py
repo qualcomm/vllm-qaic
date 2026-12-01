@@ -103,6 +103,8 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         is_kv_consumer=False,
         is_kv_producer=False,
         is_async_kv_producer=False,
+        _kv_connector_name="QaicConnector",
+        prefill_bank=None,
         supports_mm_inputs=False,
         speculative_config=spec,
         use_async_scheduling=False,
@@ -120,6 +122,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         _dflash_hidden_dtype=np.float32,
         drafter=SimpleNamespace(build_prefill_pending=lambda *args: None),
         model=RecordingModel(
+            session=SimpleNamespace(input_names=[]),
             is_vision_encoder=False,
             vocab_size=32,
             decode_bsz=num_decodes,
@@ -131,6 +134,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
     )
     for name in (
         "_prepare_qaic_inputs",
+        "_num_decode_rows_to_pad",
         "_get_cumsum_and_arange",
         "_calc_mrope_positions",
     ):
