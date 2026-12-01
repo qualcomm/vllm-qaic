@@ -159,8 +159,6 @@ def test_simple_vlm_example(
     target.llm_engine.engine_core.shutdown.assert_called_once()
 
 
-
-
 def _vlm_model(model_type="qwen3_vl", missing_phase=None, batch_size=1):
     hybrid = model_type in {"qwen3_5", "qwen3_5_moe"}
     width = 32 if hybrid else 16

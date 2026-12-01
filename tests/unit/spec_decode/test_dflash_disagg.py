@@ -4,6 +4,7 @@
 # ------------------------------------------------------------------
 """DFlash uses the completed-prefill handoff, without a streaming connector."""
 
+from collections import deque
 from contextlib import nullcontext
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from vllm.config import CompilationMode
 
 from vllm_qaic.model_loader.qaic import QaicCausalLM
 from vllm_qaic.model_loader.qaic import QaicCompilationComplete
@@ -57,6 +59,7 @@ def pipeline():
 
     model = SimpleNamespace(
         last_decode=False,
+        pending_prefill_batch_queues=deque(),
         dflash_disagg=True,
         disagg_producer_en=True,
         _dflash_pipeline_buffers=[],
@@ -442,7 +445,7 @@ def platform_config(monkeypatch):
             "override_qaic_config": {"prefill_seq_len": 128, "stages": 2}
         },
         lora_config=None,
-        compilation_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
     )
 
 
@@ -534,8 +537,9 @@ def test_dflash_consumer_does_not_add_pipeline_stages(platform_config):
 
 def test_dflash_uses_common_prefix_cache_and_multimodal_checks(platform_config):
     platform_config.cache_config.enable_prefix_caching = True
-    QaicPlatform.check_and_update_config(platform_config)
-    assert not platform_config.cache_config.enable_prefix_caching
+    with pytest.raises(ValueError, match="enable_prefix_caching=False"):
+        QaicPlatform.check_and_update_config(platform_config)
+    platform_config.cache_config.enable_prefix_caching = False
     platform_config.model_config.is_multimodal_model = True
     with pytest.raises(ValueError, match="multimodal speculative"):
         QaicPlatform.check_and_update_config(platform_config)
@@ -797,7 +801,7 @@ def test_compile_preserves_dflash_features_and_launcher_io(
     compiled = qaic._get_qaic_compile_config(config, "target")
     assert compiled.qaic_config["target_layer_ids"] == [1, 3]
     assert compiled.qaic_config["dflash_dlm_repo"] == "draft"
-    assert compiled.qaic_config.get("replicate_kv_heads", False) == bool(role)
+    assert "replicate_kv_heads" not in compiled.qaic_config
     assert compiled.cfg["prefill_only"] == (
         True if hybrid or role == "kv_producer" else False if role else None
     )
@@ -828,7 +832,7 @@ def test_compile_preserves_dflash_features_and_launcher_io(
 
 
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
-@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("thinking", [None, False, True])
 @pytest.mark.parametrize("reuse", [False, True])
 def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
     monkeypatch, model_type, thinking, reuse
@@ -853,8 +857,8 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
         "--vision-cores",
         "4",
     ]
-    if thinking:
-        argv += ["--enable-thinking"]
+    if thinking is not None:
+        argv += ["--enable-thinking" if thinking else "--disable-thinking"]
     if reuse:
         argv += [
             "--prefill-qpc",
@@ -887,7 +891,9 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
         "min_pixels": 448**2,
         "max_pixels": 448**2,
     }
-    assert manager.args.default_chat_template_kwargs == {"enable_thinking": thinking}
+    assert manager.args.default_chat_template_kwargs == {
+        "enable_thinking": True if thinking is None else thinking
+    }
     for role in ("prefill", "decode", "encode"):
         worker_args = manager.get_args(0, role)
         command = run_args_vllm_serve(
@@ -920,3 +926,24 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
             assert draft["device_group"] == [8, 9, 10, 11]
         else:
             assert "draft_override_qaic_config" not in extra
+
+
+def test_disagg_example_rejects_dflash2_before_launch(monkeypatch, capsys):
+    from transformers import AutoConfig
+
+    script = Path(__file__).resolve().parents[3] / "examples/qaic_spd_dflash_disagg.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--model", "target"])
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda name, **kw: SimpleNamespace(model_type="qwen3_5")
+        if name == "target"
+        else SimpleNamespace(architectures=["DFlash2DraftModel"]),
+    )
+    launch = Mock()
+    monkeypatch.setattr("os.execv", launch)
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(script), run_name="__main__")
+    assert exc.value.code == 2
+    assert "DFlash2 disaggregation is not supported" in capsys.readouterr().err
+    launch.assert_not_called()

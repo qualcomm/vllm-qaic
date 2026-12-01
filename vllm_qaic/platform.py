@@ -424,7 +424,9 @@ class QaicPlatform(Platform):
             and is_dflash
             and vllm_config.cache_config.enable_prefix_caching
         ):
-            raise ValueError("DFlash disaggregation requires enable_prefix_caching=False.")
+            raise ValueError(
+                "DFlash disaggregation requires enable_prefix_caching=False."
+            )
         if _HAS_TRITON and not cls.is_aot:
             if "QAIC_NUM_CORES" not in os.environ:
                 os.environ.setdefault("QAIC_NUM_CORES", str(cls.get_num_cores()))

@@ -41,8 +41,18 @@ def main() -> None:
     parser.add_argument("--tlm-cores", type=int)
     parser.add_argument("--dlm-cores", type=int)
     parser.add_argument("--vision-cores", type=int)
-    parser.add_argument(
-        "--enable-thinking", action=argparse.BooleanOptionalAction, default=False
+    thinking = parser.add_mutually_exclusive_group()
+    thinking.add_argument(
+        "--enable-thinking",
+        action="store_true",
+        default=None,
+        help="Override thinking (enabled by default for Qwen3.5-family DFlash).",
+    )
+    thinking.add_argument(
+        "--disable-thinking",
+        "--no-enable-thinking",
+        dest="enable_thinking",
+        action="store_false",
     )
     parser.add_argument(
         "--mxfp6-matmul", action=argparse.BooleanOptionalAction, default=True
@@ -57,6 +67,10 @@ def main() -> None:
 
     target = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
     config = AutoConfig.from_pretrained(args.draft_model, trust_remote_code=True)
+    if "DFlash2DraftModel" in (getattr(config, "architectures", None) or []):
+        parser.error("DFlash2 disaggregation is not supported by this example.")
+    if args.enable_thinking is None:
+        args.enable_thinking = target.model_type in {"qwen3_5", "qwen3_5_moe"}
     block_size = (
         getattr(config, "block_size", None) or config.dflash_config["block_size"]
     )
