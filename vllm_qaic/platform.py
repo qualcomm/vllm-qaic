@@ -199,8 +199,6 @@ class QaicPlatform(Platform):
         from vllm_qaic import patch  # noqa: F401
 
         if parser is not None:  # For synchronous vLLM engine
-            # disable prefix caching as QAIC backend plugin does not support it
-            parser.set_defaults(enable_prefix_caching=False)
             # add mxfp6 to quantization methods list
             quant_action = parser._option_string_actions.get("--quantization")
             if (
@@ -228,6 +226,13 @@ class QaicPlatform(Platform):
         if not cls.is_aot:
             from vllm_qaic.quantization.qaic_gpt_oss_mxfp4_config import (  # noqa: F401
                 QaicGptOssMxfp4Config,
+            )
+
+            from vllm.model_executor.models import ModelRegistry
+
+            ModelRegistry.register_model(
+                "Qwen3_5MoeForConditionalGeneration",
+                "vllm_qaic.ops.gdn_qaic:QaicQwen3_5MoeForConditionalGeneration",
             )
 
     @classmethod
@@ -529,15 +534,52 @@ class QaicPlatform(Platform):
 
         if not cls.is_aot:
             # TODO: Re-enable JIT warmup once QAIC JIT support is fully onboarded.
+            # Note: upstream's rejection-sampler warmup declares fp64 uniforms,
+            # which QAIC does not support.
             vllm_config.kernel_config.enable_jit_warmup = False
             assert vllm_config.kv_transfer_config is None, (
                 "QAIC eager mode does not support disaggregated serving"
             )
             if vllm_config.speculative_config:
-                raise ValueError(
-                    "Speculative decoding (SpD) is not supported in eager "
-                    "mode on QAIC. SpD requires AOT (non-eager) compilation."
-                )
+                _method = vllm_config.speculative_config.method
+                if _method not in {"ngram", "suffix"}:
+                    raise ValueError(
+                        f"Speculative decoding method {_method!r} is not "
+                        "supported in eager (PYT) mode on QAIC. "
+                        "Only 'ngram' and 'suffix' are supported. "
+                        "Draft-model SpD requires AOT compilation."
+                    )
+                # Upstream keeps k+1 recurrent-state slots per request and
+                # resumes from slot num_accepted_tokens-1, but only for
+                # is_hybrid models, so attention-free models are unsupported
+                # upstream too. For hybrids, vLLM v0.30.0 sends a decode with
+                # zero drafts (common for ngram/suffix) down the non-spec path,
+                # which reads stale slot 0 after a multi-token accept, so greedy
+                # output diverges. Fixed upstream in vllm#56531 (first in
+                # v0.32.0), which keeps zero-draft decodes on the spec path.
+                if model_config.is_hybrid or model_config.is_attention_free:
+                    raise ValueError(
+                        "Speculative decoding is not supported in eager (PYT) "
+                        "mode on QAIC for hybrid or attention-free (recurrent "
+                        "state) models: recurrent-state speculative decoding "
+                        "is not validated on QAIC."
+                    )
+                if model_config.use_fp64_gumbel:
+                    raise ValueError(
+                        "use_fp64_gumbel is not supported with speculative "
+                        "decoding in eager (PYT) mode: QAIC has no float64."
+                    )
+                # patch_qaic_triton_import (pre_register_and_update) sets
+                # HAS_TRITON only when the Qualcomm backend is present.
+                from vllm.triton_utils import HAS_TRITON
+
+                if not HAS_TRITON:
+                    raise RuntimeError(
+                        "Speculative decoding in eager (PYT) mode on QAIC "
+                        "requires Qualcomm Triton with qcom_hexagon_backend "
+                        "for the rejection-sampler kernels. Install the "
+                        "Qualcomm Triton wheel."
+                    )
             if scheduler_config.async_scheduling:
                 logger.warning_once(
                     "QAIC eager mode does not support async scheduling; "
