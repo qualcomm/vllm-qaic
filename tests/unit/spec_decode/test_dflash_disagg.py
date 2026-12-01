@@ -5,6 +5,7 @@
 """DFlash uses the completed-prefill handoff, without a streaming connector."""
 
 from contextlib import nullcontext
+from collections import deque
 import json
 from pathlib import Path
 from queue import Queue
@@ -15,10 +16,11 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from vllm.config import CompilationMode
 
 from vllm_qaic.model_loader.qaic import QaicCausalLM
 from vllm_qaic.model_loader.qaic import QaicCompilationComplete
-from vllm_qaic.platform_base import QaicPlatform
+from vllm_qaic.platform import QaicPlatform
 from vllm_qaic.spec_decode.dflash_draft_model import QaicDFlashProposer
 from vllm_qaic.utils.qaic_utils import KVCacheKind
 from vllm_qaic.worker.model_runner import QaicModelRunnerAoT
@@ -54,6 +56,7 @@ def pipeline():
 
     model = SimpleNamespace(
         last_decode=False,
+        pending_prefill_batch_queues=deque(),
         dflash_disagg=True,
         disagg_producer_en=True,
         _dflash_pipeline_buffers=[],
@@ -319,7 +322,7 @@ def platform_config(monkeypatch):
             "override_qaic_config": {"prefill_seq_len": 128, "stages": 2}
         },
         lora_config=None,
-        compilation_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
     )
 
 
@@ -406,8 +409,9 @@ def test_dflash_consumer_does_not_add_pipeline_stages(platform_config):
 
 def test_dflash_uses_common_prefix_cache_and_multimodal_checks(platform_config):
     platform_config.cache_config.enable_prefix_caching = True
-    QaicPlatform.check_and_update_config(platform_config)
-    assert not platform_config.cache_config.enable_prefix_caching
+    with pytest.raises(ValueError, match="enable_prefix_caching=False"):
+        QaicPlatform.check_and_update_config(platform_config)
+    platform_config.cache_config.enable_prefix_caching = False
     platform_config.model_config.is_multimodal_model = True
     with pytest.raises(AssertionError, match="SPD with Multi-modality"):
         QaicPlatform.check_and_update_config(platform_config)
@@ -646,7 +650,8 @@ def test_compile_preserves_dflash_features_and_launcher_io(
     compiled = qaic._get_qaic_compile_config(config, "target")
     assert compiled.qaic_config["target_layer_ids"] == [1, 3]
     assert compiled.qaic_config["dflash_dlm_repo"] == "draft"
-    assert compiled.qaic_config["replicate_kv_heads"]
+    # Current main leaves KV-head replication to QEfficient unless overridden.
+    assert "replicate_kv_heads" not in compiled.qaic_config
     assert compiled.cfg["prefill_only"] == (role == "kv_producer")
     assert compiled.num_logits_to_keep == (1 if role == "kv_producer" else 16)
     assert {

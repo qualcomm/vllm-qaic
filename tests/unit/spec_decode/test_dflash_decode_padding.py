@@ -117,6 +117,8 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         is_kv_consumer=consumer,
         is_kv_producer=False,
         is_async_kv_producer=False,
+        _kv_connector_name="QaicConnector",
+        prefill_bank=None,
         supports_mm_inputs=False,
         model_config=SimpleNamespace(get_hidden_size=lambda: 8),
         speculative_config=spec,
@@ -140,6 +142,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
             build_prefill_pending=lambda *args: None, queue_prefill=Mock()
         ),
         model=RecordingModel(
+            session=SimpleNamespace(input_names=[]),
             is_vision_encoder=False,
             vocab_size=32,
             decode_bsz=num_decodes,
