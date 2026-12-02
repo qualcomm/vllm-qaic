@@ -605,19 +605,22 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
     ):
         for _, bidx in enumerate(batch_indices):
             if kv_caches[bidx] is not None and len(kv_caches[bidx]) > 0:
+                assert len(self.kv_cache_info) == len(kv_caches[bidx]), (
+                    f"KV buffer count mismatch: "
+                    f"expected {len(self.kv_cache_info)} buffers, "
+                    f"got {len(kv_caches[bidx])}"
+                )
                 resharded = False
                 for buff_idx in range(len(kv_caches[bidx])):
                     buf = kv_caches[bidx][buff_idx]
                     kv_kind = self.kv_cache_info[buff_idx][3]
                     target_heads = self.kv_cache_info[buff_idx][0][1]
-                    if buf.size == 0 or target_heads == buf.shape[1]:
-                        continue
                     # reshard the CP=1 prefill KV into the
                     # decode QPC's CP=cp layout (cp derived from the
-                    # head-axis ratio). Only validated for MiniMax M3;
-                    # other models with a head-count mismatch are left
-                    # unresharded for now.
+                    # head-axis ratio). Only validated for MiniMax M3.
                     if self.session._is_minimax_m3:
+                        if buf.size == 0 or target_heads == buf.shape[1]:
+                            continue
                         resharded = True
                         if kv_kind == KVCacheKind.INDEX:
                             cp = target_heads // buf.shape[1]
@@ -631,7 +634,12 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                             if padded_len > real_len:
                                 buf = np.pad(
                                     buf,
-                                    [(0, 0), (0, 0), (0, padded_len - real_len), (0, 0)],
+                                    [
+                                        (0, 0),
+                                        (0, 0),
+                                        (0, padded_len - real_len),
+                                        (0, 0),
+                                    ],
                                 )
                             kv_caches[bidx][buff_idx] = index_cp1_to_cpn(
                                 buf, cp, self.index_block_size, padded_len, head_dim
@@ -647,12 +655,26 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                             if padded_len > real_len:
                                 buf = np.pad(
                                     buf,
-                                    [(0, 0), (0, 0), (0, padded_len - real_len), (0, 0)],
+                                    [
+                                        (0, 0),
+                                        (0, 0),
+                                        (0, padded_len - real_len),
+                                        (0, 0),
+                                    ],
                                 )
                             kv_heads = buf.shape[1]
                             kv_caches[bidx][buff_idx] = attention_cp1_to_cpn(
                                 buf, cp, kv_heads, padded_len // cp, head_dim
                             )
+                    elif buf.size > 0 and target_heads != buf.shape[1]:
+                        # broadcast MLA buffers across num heads (zero-copy)
+                        assert buf.shape[1] == 1, (
+                            f"MLA KV head expansion expects num_heads=1 in received "
+                            f"buffer, got {buf.shape[1]} (shape={buf.shape})"
+                        )
+                        kv_caches[bidx][buff_idx] = np.broadcast_to(
+                            buf, (buf.shape[0], target_heads) + buf.shape[2:]
+                        )
 
                 # Update kv cache setDataWith
                 slicing_spec_handle = None
@@ -666,9 +688,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         )
                     )
                     slicing_spec_handle = (
-                        self.session.build_slicing_spec_handle_from_buffers(
-                            buf_dict
-                        )
+                        self.session.build_slicing_spec_handle_from_buffers(buf_dict)
                     )
                 _ = self.session.set_data_for_kv_handoff(
                     kv_caches[bidx],
