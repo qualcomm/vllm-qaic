@@ -134,18 +134,36 @@ def test_dflash2_argmax_compile_policy(
         assert "node_precision_info" not in result.cfg
 
 
-def test_dflash2_disaggregation_is_not_enabled():
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+def test_dflash2_derives_same_features_for_each_role(kv_role):
     config = SimpleNamespace(
-        additional_config={},
-        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+        additional_config={"override_qaic_config": {"prefill_seq_len": 128}},
+        kv_transfer_config=SimpleNamespace(kv_role=kv_role) if kv_role else None,
         speculative_config=SimpleNamespace(
+            num_speculative_tokens=7,
             target_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type="qwen3_5")
+                model="target", hf_config=SimpleNamespace(model_type="qwen3_5")
             ),
             draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+                model="draft",
+                hf_config=SimpleNamespace(
+                    architectures=["DFlash2DraftModel"],
+                    dflash_config={
+                        "block_size": 8,
+                        "target_layer_ids": [5, 19, 33, 47, 61],
+                        "mask_token_id": 7,
+                    },
+                ),
             ),
         ),
     )
-    with pytest.raises(ValueError, match="non-disaggregated"):
-        _derive_dflash_config(config)
+    _derive_dflash_config(config)
+    assert config.additional_config["dflash_cfg"] == {
+        "is_dflash2": True,
+        "block_size": 8,
+        "target_layer_ids": [5, 19, 33, 47, 61],
+        "mask_token_id": 7,
+        "tlm_repo": "target",
+        "tlm_model_type": "qwen3_5",
+        "dlm_repo": "draft",
+    }

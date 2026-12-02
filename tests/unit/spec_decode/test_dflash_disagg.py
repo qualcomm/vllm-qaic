@@ -412,7 +412,9 @@ def platform_config(monkeypatch):
     mm_config = SimpleNamespace(mm_processor_cache_gb=4, mm_processor_kwargs={})
     return SimpleNamespace(
         speculative_config=SimpleNamespace(
-            method="dflash", max_num_new_slots_for_drafting=16
+            method="dflash",
+            max_num_new_slots_for_drafting=16,
+            uses_dynamic_speculative_decoding=lambda: False,
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="future_dense"),
@@ -455,7 +457,6 @@ def platform_config(monkeypatch):
         ("model_config", "is_moe", True, "dense attention"),
         ("model_config", "is_hybrid", True, "dense attention"),
         ("model_config", "is_attention_free", True, "dense attention"),
-        ("scheduler_config", "async_scheduling", True, "synchronous"),
         (
             "kv_transfer_config",
             "kv_connector",
@@ -470,6 +471,18 @@ def test_disaggregation_rejects_unsupported_configuration(
     setattr(getattr(platform_config, section), field, value)
     with pytest.raises(ValueError, match=message):
         QaicPlatform.check_and_update_config(platform_config)
+
+
+@pytest.mark.parametrize("model_type", ["qwen3", "qwen3_5", "qwen3_5_moe"])
+def test_disaggregation_uses_common_aot_sync_fallback(platform_config, model_type):
+    cfg = platform_config
+    cfg.model_config.hf_config.model_type = model_type
+    cfg.model_config.is_multimodal_model = model_type != "qwen3"
+    cfg.model_config.is_hybrid = model_type != "qwen3"
+    cfg.model_config.is_moe = model_type == "qwen3_5_moe"
+    cfg.scheduler_config.async_scheduling = True
+    QaicPlatform.check_and_update_config(cfg)
+    assert cfg.scheduler_config.async_scheduling is False
 
 
 @pytest.mark.parametrize(
@@ -548,7 +561,9 @@ def test_dflash_uses_common_prefix_cache_and_multimodal_checks(platform_config):
 @pytest.mark.parametrize("method", [None, "ngram", "draft_model", "suffix"])
 def test_dflash_guards_do_not_restrict_other_methods(platform_config, method):
     platform_config.speculative_config = (
-        SimpleNamespace(method=method) if method else None
+        SimpleNamespace(method=method, uses_dynamic_speculative_decoding=lambda: False)
+        if method
+        else None
     )
     platform_config.model_config.is_moe = True
     platform_config.model_config.is_hybrid = True
@@ -751,13 +766,16 @@ def test_example_uses_unchanged_launcher(monkeypatch, reuse, pp, bs):
         {"split_model_io": False, "split_retained_state_io": False},
     ],
 )
+@pytest.mark.parametrize("dflash2", [False, True])
 def test_compile_preserves_dflash_features_and_launcher_io(
-    monkeypatch, model_type, role, stages, io_config
+    monkeypatch, model_type, role, stages, io_config, dflash2
 ):
     from vllm_qaic.model_loader import qaic
 
     is_vlm = model_type in {"qwen3_vl", "qwen3_5", "qwen3_5_moe"}
     hybrid = model_type in {"qwen3_5", "qwen3_5_moe"}
+    block_size = 8 if dflash2 else 16
+    layer_ids = [0, 2] if dflash2 else [1, 3]
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             quantization=None,
@@ -784,14 +802,17 @@ def test_compile_preserves_dflash_features_and_launcher_io(
                 **io_config,
             },
             "dflash_cfg": {
-                "block_size": 16,
-                "target_layer_ids": [1, 3],
+                "is_dflash2": dflash2,
+                "block_size": block_size,
+                "target_layer_ids": layer_ids,
                 "dlm_repo": "draft",
                 "tlm_repo": "target",
                 "tlm_model_type": model_type,
             },
         },
-        speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=15),
+        speculative_config=SimpleNamespace(
+            method="dflash", num_speculative_tokens=block_size - 1
+        ),
         kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
         lora_config=None,
     )
@@ -799,13 +820,16 @@ def test_compile_preserves_dflash_features_and_launcher_io(
         qaic, "QAIC_DEVICE_CONFIG", {"default": {}, "target": {}, "draft": {}}
     )
     compiled = qaic._get_qaic_compile_config(config, "target")
-    assert compiled.qaic_config["target_layer_ids"] == [1, 3]
+    assert compiled.qaic_config["target_layer_ids"] == layer_ids
     assert compiled.qaic_config["dflash_dlm_repo"] == "draft"
+    assert compiled.qaic_config.get("dflash2_checkpoint") == (
+        "draft" if dflash2 else None
+    )
     assert "replicate_kv_heads" not in compiled.qaic_config
     assert compiled.cfg["prefill_only"] == (
         True if hybrid or role == "kv_producer" else False if role else None
     )
-    assert compiled.num_logits_to_keep == (1 if role == "kv_producer" else 16)
+    assert compiled.num_logits_to_keep == (1 if role == "kv_producer" else block_size)
     expected_io = io_config
     if is_vlm:
         expected_io = (
@@ -819,7 +843,7 @@ def test_compile_preserves_dflash_features_and_launcher_io(
         assert "vision_size" not in compiled.cfg
         assert "num_speculative_tokens" not in compiled.cfg
     if hybrid:
-        assert compiled.cfg["dflash_block_size"] == 16
+        assert compiled.cfg["dflash_block_size"] == block_size
         assert compiled.cfg.get("enable_chunking", False) == (
             model_type == "qwen3_5_moe"
         )
@@ -834,8 +858,9 @@ def test_compile_preserves_dflash_features_and_launcher_io(
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
 @pytest.mark.parametrize("thinking", [None, False, True])
 @pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("dflash2", [False, True])
 def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
-    monkeypatch, model_type, thinking, reuse
+    monkeypatch, model_type, thinking, reuse, dflash2
 ):
     launcher = pytest.importorskip("qaic_disagg.__main__")
     from qaic_disagg.utils import run_args_vllm_serve
@@ -876,7 +901,10 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
         "from_pretrained",
         lambda name, **kw: SimpleNamespace(model_type=model_type, vision_config={})
         if name == "target"
-        else SimpleNamespace(block_size=16),
+        else SimpleNamespace(
+            architectures=["DFlash2DraftModel" if dflash2 else "DFlashDraftModel"],
+            block_size=8 if dflash2 else 16,
+        ),
     )
     captured = []
     monkeypatch.setattr(
@@ -892,7 +920,7 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
         "max_pixels": 448**2,
     }
     assert manager.args.default_chat_template_kwargs == {
-        "enable_thinking": True if thinking is None else thinking
+        "enable_thinking": not dflash2 if thinking is None else thinking
     }
     for role in ("prefill", "decode", "encode"):
         worker_args = manager.get_args(0, role)
@@ -919,16 +947,22 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
         if role != "encode":
             assert override["skip_vision"]
             assert override["pretrained_extra_args"] == {"continuous_batching": False}
+            spec = json.loads(command[command.index("--speculative-config") + 1])
+            assert spec == {
+                "method": "dflash",
+                "model": "draft",
+                "num_speculative_tokens": 7 if dflash2 else 15,
+            }
         if role == "decode":
             draft = extra["draft_override_qaic_config"]
             assert draft["num_cores"] == 4
-            assert draft["prefill_seq_len"] == 16
+            assert draft["prefill_seq_len"] == (8 if dflash2 else 16)
             assert draft["device_group"] == [8, 9, 10, 11]
         else:
             assert "draft_override_qaic_config" not in extra
 
 
-def test_disagg_example_rejects_dflash2_before_launch(monkeypatch, capsys):
+def test_disagg_example_supports_dflash2_without_vision(monkeypatch):
     from transformers import AutoConfig
 
     script = Path(__file__).resolve().parents[3] / "examples/qaic_spd_dflash_disagg.py"
@@ -938,12 +972,19 @@ def test_disagg_example_rejects_dflash2_before_launch(monkeypatch, capsys):
         "from_pretrained",
         lambda name, **kw: SimpleNamespace(model_type="qwen3_5")
         if name == "target"
-        else SimpleNamespace(architectures=["DFlash2DraftModel"]),
+        else SimpleNamespace(
+            architectures=["DFlash2DraftModel"], dflash_config={"block_size": 8}
+        ),
     )
     launch = Mock()
     monkeypatch.setattr("os.execv", launch)
-    with pytest.raises(SystemExit) as exc:
-        runpy.run_path(str(script), run_name="__main__")
-    assert exc.value.code == 2
-    assert "DFlash2 disaggregation is not supported" in capsys.readouterr().err
-    launch.assert_not_called()
+    runpy.run_path(str(script), run_name="__main__")
+    launch.assert_called_once()
+    command = launch.call_args.args[1]
+    assert "--encode-device-group" not in command
+    spec = json.loads(command[command.index("--speculative-config") + 1])
+    assert spec["method"] == "dflash"
+    assert spec["num_speculative_tokens"] == 7
+    assert json.loads(command[command.index("--default-chat-template-kwargs") + 1]) == {
+        "enable_thinking": False
+    }

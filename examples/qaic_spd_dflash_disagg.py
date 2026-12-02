@@ -2,10 +2,11 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause-Clear
 # ------------------------------------------------------------------
-"""Non-streaming DFlash disaggregation for text and vision-language models.
+"""Non-streaming DFlash/DFlash2 disaggregation for text and vision-language models.
 
 Requires qaic_disagg with speculative decoding support. Prompt features travel
 with the completed target KV handoff; DLM prefill runs on the decode side.
+DFlash2 uses argmax drafting, without candidate-selector rescoring.
 Omit QPC paths to use QEfficient's compile cache or compile missing configurations.
 Additional arguments are forwarded to the existing qaic_disagg launcher.
 """
@@ -46,7 +47,7 @@ def main() -> None:
         "--enable-thinking",
         action="store_true",
         default=None,
-        help="Override thinking (enabled by default for Qwen3.5-family DFlash).",
+        help="Override thinking (Qwen3.5-family default: DFlash on, DFlash2 off).",
     )
     thinking.add_argument(
         "--disable-thinking",
@@ -67,10 +68,11 @@ def main() -> None:
 
     target = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
     config = AutoConfig.from_pretrained(args.draft_model, trust_remote_code=True)
-    if "DFlash2DraftModel" in (getattr(config, "architectures", None) or []):
-        parser.error("DFlash2 disaggregation is not supported by this example.")
+    is_dflash2 = "DFlash2DraftModel" in (getattr(config, "architectures", None) or [])
     if args.enable_thinking is None:
-        args.enable_thinking = target.model_type in {"qwen3_5", "qwen3_5_moe"}
+        args.enable_thinking = (
+            target.model_type in {"qwen3_5", "qwen3_5_moe"} and not is_dflash2
+        )
     block_size = (
         getattr(config, "block_size", None) or config.dflash_config["block_size"]
     )

@@ -279,7 +279,10 @@ python examples/qaic_spd_dflash_disagg.py \
 For Qwen3.5 MoE, select a matching target/draft pair, for example
 `Qwen/Qwen3.6-35B-A3B` and `z-lab/Qwen3.6-35B-A3B-DFlash`. The same language
 workers accept text-only requests. Omit `--vision-devices` when serving only text.
-Qwen3.5-family examples disable thinking by default; `--enable-thinking` opts in.
+For DFlash2, use `Qwen/Qwen3.8-27B` and `z-lab/Qwen3.8-27B-DFlash2`.
+It uses the same handoff and decode-side prefill with argmax drafting.
+Qwen3.5-family examples enable thinking for DFlash and disable it for DFlash2;
+`--enable-thinking` and `--disable-thinking` override the default.
 At batch size one they disable graph-level continuous batching; higher batches
 retain continuous batching. Hybrid targets transfer conv/recurrent state along
 with attention KV; verification keeps the accepted-prefix replay protocol.
@@ -295,5 +298,5 @@ For older QPCs whose exposed cache bindings use `past_key`, `past_value`,
 
 This path requires synchronous scheduling and disabled prefix caching on both
 workers. DLM prompt prefill is not streamed or calculated inside the TLM.
-DFlash2, hybrid architectures other than Qwen3.5, other connectors, and CCL are
+Hybrid architectures other than Qwen3.5, other connectors, and CCL are
 not supported by this path.

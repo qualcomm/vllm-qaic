@@ -95,6 +95,25 @@ class QaicVllmConfig(VllmConfig):
     device_config: DeviceConfig = Field(default_factory=QaicDeviceConfig)
     """Device configuration."""
 
+    def _get_v1_model_runner_unsupported_features(self) -> list[str]:
+        from vllm.platforms import current_platform
+
+        unsupported = super()._get_v1_model_runner_unsupported_features()
+        if (
+            getattr(current_platform, "is_aot", False)
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dflash"
+        ):
+            # v0.30's native V1 restrictions do not apply to QAIC's separate
+            # QEfficient draft runtime. DFlash2 explicitly uses argmax here,
+            # not the native V2 candidate selector.
+            unsupported = [
+                feature
+                for feature in unsupported
+                if feature not in {"mixed sliding/full dflash drafts", "dflash2 drafts"}
+            ]
+        return unsupported
+
     @property
     def max_concurrent_batches(self) -> int:
         # PP requires PP-size concurrent batches to fill the pipeline.

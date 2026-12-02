@@ -697,6 +697,9 @@ class QaicPlatform(Platform):
         assert not (vllm_config.lora_config and model_config.is_multimodal_model), (
             "LORA with Multi-modality is not yet supported for QAIC backend"
         )
+        if cls.is_aot and spec_config is not None:
+            cls._check_aot_speculative_config(vllm_config)
+
         if spec_config and model_config.is_multimodal_model:
             from vllm_qaic.utils.qaic_utils import DFLASH_VLM_MODEL_TYPES
 
@@ -781,9 +784,6 @@ class QaicPlatform(Platform):
                     "Falling back to non-async scheduling."
                 )
                 scheduler_config.async_scheduling = False
-
-        if cls.is_aot and vllm_config.speculative_config is not None:
-            cls._check_aot_speculative_config(vllm_config)
 
         cache_config = vllm_config.cache_config
         if cache_config and cls.is_aot:

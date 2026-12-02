@@ -8,6 +8,10 @@ The supported vLLM v0.30.0 already includes this native registry entry.
 No registry patch or runtime registration in `platform.py` is required.
 QAIC loads the native DFlash2 graph through QEfficient.
 
+The AOT DFlash configuration exempts this separate draft runtime from v0.30's
+native V1 restrictions on DFlash2 and mixed sliding/full-attention drafts.
+Other model-runner restrictions and eager-mode checks remain unchanged.
+
 ## Standalone VLM Example
 
 The existing example supports both DFlash and DFlash2. Without QPC paths, it
@@ -32,5 +36,5 @@ and disabled with DFlash2, selected from the draft configuration. Other targets
 keep thinking disabled. Use `--enable-thinking` or `--disable-thinking` to override.
 The BS1 Qwen3.5-family target disables continuous-batching cache indexing at
 export; draft and vision settings are unchanged. Existing QPC graphs are not
-modified by this setting. DFlash2 uses argmax drafting and supports
-non-disaggregated execution only in this integration.
+modified by this setting. DFlash2 uses argmax drafting. Disaggregated execution
+uses the same proposer through `examples/qaic_spd_dflash_disagg.py`.

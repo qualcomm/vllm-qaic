@@ -1653,8 +1653,6 @@ def _derive_dflash_config(vllm_config) -> None:
         return
     dlm_hf = spec_config.draft_model_config.hf_config
     is_dflash2 = "DFlash2DraftModel" in (getattr(dlm_hf, "architectures", None) or [])
-    if is_dflash2 and getattr(vllm_config, "kv_transfer_config", None):
-        raise ValueError("DFlash2 currently supports non-disaggregated serving only.")
     dflash_section = getattr(dlm_hf, "dflash_config", None)
     if dflash_section is None and hasattr(dlm_hf, "to_dict"):
         dflash_section = dlm_hf.to_dict().get("dflash_config")
@@ -1700,6 +1698,10 @@ def _derive_dflash_config(vllm_config) -> None:
     }
     if is_dflash2:
         additional_config["dflash_cfg"]["is_dflash2"] = True
+        logger.info(
+            "QAIC DFlash2 uses argmax drafting; candidate-selector rescoring "
+            "is disabled."
+        )
 
 
 def load_qaic_model(
