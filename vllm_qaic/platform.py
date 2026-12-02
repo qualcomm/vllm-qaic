@@ -385,12 +385,30 @@ class QaicPlatform(Platform):
                 QaicGptOssMxfp4Config,
             )
 
-            from vllm.model_executor.models import ModelRegistry
+            cls._register_qaic_gdn_model()
 
-            ModelRegistry.register_model(
-                "Qwen3_5MoeForConditionalGeneration",
-                "vllm_qaic.ops.gdn_qaic:QaicQwen3_5MoeForConditionalGeneration",
+    @classmethod
+    def _register_qaic_gdn_model(cls) -> None:
+        """Route Qwen3.5-MoE GDN layers to the Hexagon kernels (eager mode).
+
+        With VLLM_QAIC_TRITON_GDN set, the upstream model is left registered so
+        its GDN layers run vLLM's Triton forward (forward_cuda) instead.
+        """
+        from vllm_qaic.ops._triton_flags import triton_op_enabled
+
+        if triton_op_enabled("GDN"):
+            logger.info(
+                "VLLM_QAIC_TRITON_GDN is set: Qwen3.5 GDN layers use the "
+                "upstream Triton forward instead of the QAIC Hexagon kernels."
             )
+            return
+
+        from vllm.model_executor.models import ModelRegistry
+
+        ModelRegistry.register_model(
+            "Qwen3_5MoeForConditionalGeneration",
+            "vllm_qaic.ops.gdn_qaic:QaicQwen3_5MoeForConditionalGeneration",
+        )
 
     @classmethod
     def import_kernels(cls) -> None:
