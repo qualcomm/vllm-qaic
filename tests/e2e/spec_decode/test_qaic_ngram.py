@@ -70,14 +70,14 @@ def _mode() -> str:
 
 
 @pytest.fixture(autouse=True)
-def _spawn_engine_core_in_eager(monkeypatch):
-    """Each test builds several LLMs on the same QID in sequence. In eager mode
-    the frontend's `import torch` opens the QAIC device; a forked EngineCore
-    inherits that handle, and the NSPs it claims stay reserved until the
-    frontend exits, so the next LLM fails with "QID: N has 0 free nsps".
-    A spawned EngineCore owns its own handle and releases the NSPs on exit."""
-    if _mode() == "eager":
-        monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+def _spawn_engine_core(monkeypatch):
+    """Each test builds several LLMs on the same QIDs in sequence. The frontend
+    opens a QAIC device handle (eager: `import torch`; AOT: the platform's
+    hardware-version query on QID 0); a forked EngineCore inherits that handle,
+    and the NSPs it claims stay reserved until the frontend exits, so a later
+    LLM fails with "Insufficient resources: nsp". A spawned EngineCore owns its
+    own handle and releases the NSPs on exit."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 
 def _counter_total(metrics, name: str) -> int:
@@ -106,14 +106,6 @@ def _spec_counter_deltas(before, after) -> tuple[int, int]:
     return drafted, accepted
 
 
-# TODO: re-enable on AOT once the Numba rejection-sampler install targets the
-# vllm 0.30.0 kernel dispatchers (`_rejection_greedy_sample` etc.): rebinding
-# the `*_kernel` globals no longer takes effect, so the first verify step fails
-# with "Cannot inspect kernel parameters".
-@pytest.mark.skipif(
-    current_platform.is_aot_inference(),
-    reason="AOT Numba rejection sampler is not wired to vllm 0.30.0 dispatchers",
-)
 @pytest.mark.qaic_test_config(
     {
         "aot": dict(
