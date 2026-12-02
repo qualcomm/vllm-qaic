@@ -106,7 +106,7 @@
 #       main process before fork) is sufficient.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 6. File: patch_qaic_triton_import.py **
+# ** 7. File: patch_qaic_triton_import.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.triton_utils.HAS_TRITON / triton / tl / tldevice
 #    Why:
@@ -130,7 +130,7 @@
 #       and v1/worker/, which only load during model/worker construction.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 7. File: patch_mooncake_connector.py **
+# ** 8. File: patch_mooncake_connector.py **
 #   1. vllm.distributed.kv_transfer.kv_connector.v1.mooncake.
 #      mooncake_connector.MooncakeConnectorWorker.__init__
 #    Why:
@@ -140,7 +140,7 @@
 #       Temporarily make current_device_index() return 0 during worker init.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 8. File: patch_linear.py **
+# ** 9. File: patch_linear.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.model_executor.layers.linear.UnquantizedLinearMethod.apply
 #   2. vllm.model_executor.layers.vocab_parallel_embedding.
@@ -161,7 +161,7 @@
 #       reads it) — added in platform.py.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 9. File: patch_reshape_and_cache.py **
+# ** 10. File: patch_reshape_and_cache.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.v1.attention.ops.triton_reshape_and_cache_flash.
 #        triton_reshape_and_cache_flash
@@ -182,7 +182,7 @@
 #       backend is the only caller of this wrapper on QAIC.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 10. File: patch_fp8_scaled_mm.py **
+# ** 11. File: patch_fp8_scaled_mm.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.model_executor.kernels.linear._POSSIBLE_FP8_KERNELS
 #   2. vllm.model_executor.kernels.linear._POSSIBLE_FP8_BLOCK_KERNELS
@@ -207,7 +207,7 @@
 #       along K within a K-tile, so it hoists out of that tile's partial sum.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 11. File: patch_gemma4_dtype.py **
+# ** 12. File: patch_gemma4_dtype.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.model_executor.models.gemma4_mm.Gemma4ForConditionalGeneration.__init__
 #    Why:
@@ -218,7 +218,7 @@
 #       model_config.dtype before calling the original __init__.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 12. File: patch_fused_moe_activation.py **
+# ** 13. File: patch_fused_moe_activation.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.model_executor.layers.fused_moe.fused_moe.apply_moe_activation
 #    Why:
@@ -236,7 +236,7 @@
 #       function.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 13. File: patch_fused_moe_sum.py **
+# ** 14. File: patch_fused_moe_sum.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm._custom_ops.moe_sum
 #    Why:
@@ -253,7 +253,7 @@
 #       to upstream's Triton masked_moe_sum kernel.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 14. File: patch_fused_moe_align.py **
+# ** 15. File: patch_fused_moe_align.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm._custom_ops.moe_align_block_size
 #    Why:
@@ -272,7 +272,7 @@
 #       allocation and expert_map remapping stay upstream's.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 15. File: patch_empty_cache.py **
+# ** 16. File: patch_empty_cache.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. torch.accelerator.empty_cache
 #    Why:
@@ -285,7 +285,7 @@
 #       Imported by QaicPlatform.pre_register_and_update only in PYT mode.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 16. File: patch_oai_triton_experts.py **
+# ** 17. File: patch_oai_triton_experts.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.model_executor.layers.fused_moe.experts.
 #        gpt_oss_triton_kernels_moe.OAITritonExperts._make_routing_data / apply
@@ -301,7 +301,7 @@
 #       validated, when VLLM_QAIC_TRITON_FUSED_MOE selects GPT-OSS Triton.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
-# ** 17. File: patch_engine_args.py **
+# ** 18. File: patch_engine_args.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. vllm.engine.arg_utils.EngineArgs.
 #        _set_default_chunked_prefill_and_prefix_caching_args
@@ -327,6 +327,51 @@
 #    How:
 #       Wrap create_model_config to pass self.additional_config to
 #       QaicPlatform.set_engine_additional_config before building ModelConfig.
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#
+# ** 19. File: patch_mem_utils.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. vllm.utils.mem_utils.MemorySnapshot.__post_init__ / measure
+#   2. vllm.utils.mem_utils.memory_profiling
+#    Why:
+#       Upstream measures memory through torch.accelerator.*, which asserts
+#       that the allocator is PyTorch's DeviceAllocator. QAIC memory is
+#       allocated by qaicrt, so those calls crash.
+#    How:
+#       Query current_platform instead (current_device, memory_stats,
+#       mem_get_info, memory_reserved, empty_cache, reset_peak_memory_stats),
+#       falling back to CPU/psutil values when a hook is missing.
+#       memory_profiling sets non_kv_cache_memory to the drop in free memory
+#       since before_create plus the transient peak headroom: QAIC reports no
+#       reserved memory, so adding weights on top would count them twice.
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#
+# ** 20. File: patch_block_table.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. vllm.v1.worker.block_table.BlockTable.compute_slot_mapping
+#    Why:
+#       Upstream computes the slot mapping with a @triton.jit kernel, which
+#       cannot be launched on QAIC.
+#    How:
+#       Compute the same mapping with numpy on the host, including the
+#       interleaved DCP/PCP layout, pad the remaining slots with PAD_SLOT_ID
+#       and copy the result to the device.
+#    Note:
+#       Imported only when VLLM_QAIC_ENABLE_TRITON_ATTN is not set. The Triton
+#       attention backend needs upstream's kernel to feed
+#       triton_reshape_and_cache_flash, which patch_reshape_and_cache.py
+#       patches instead.
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#
+# ** 21. File: __init__.py (inline, at the end of this file) **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. vllm.model_executor.warmup.kernel_warmup.qwen_triton_warmup
+#    Why:
+#       It pre-compiles Triton GDN kernels via triton.next_power_of_2, which
+#       Triton 3.x no longer has. On QAIC, GDN runs on Hexagon NSP kernels,
+#       not Triton.
+#    How:
+#       Replace it with a no-op, when present, so kernel_warmup completes.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # =================
 
