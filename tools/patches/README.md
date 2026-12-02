@@ -8,6 +8,10 @@ The supported vLLM v0.30.0 already includes this native registry entry.
 No registry patch or runtime registration in `platform.py` is required.
 QAIC loads the native DFlash2 graph through QEfficient.
 
+The AOT DFlash configuration exempts this separate draft runtime from v0.30's
+native V1 restrictions on DFlash2 and mixed sliding/full-attention drafts.
+Other model-runner restrictions and eager-mode checks remain unchanged.
+
 ## Standalone VLM Example
 
 The existing example supports both DFlash and DFlash2. Without QPC paths, it

@@ -59,6 +59,13 @@ if TYPE_CHECKING:
     # Triton kernel (masked_moe_sum) via patch_fused_moe_sum; when unset the
     # PyTorch implementation of the same semantics is used.
     VLLM_QAIC_TRITON_MOE_SUM: bool = False
+    # Run the Qwen3.5 GDN (Gated DeltaNet) linear-attention layers through
+    # vLLM's upstream Triton forward (forward_cuda) instead of the QAIC Hexagon
+    # NSP kernels in ops/gdn_qaic.py; also leaves vLLM's Qwen GDN Triton kernel
+    # warmup enabled.
+    VLLM_QAIC_TRITON_GDN: bool = False
+    # Log the per-layer wall time of the Hexagon GDN core (ops/gdn_qaic.py).
+    VLLM_QAIC_GDN_TIMING: bool = False
 
 
 # --8<-- [start:env-vars-definition]
@@ -93,6 +100,8 @@ qaic_environment_variables: dict[str, Callable[[], Any]] = {
     == "1",
     "VLLM_QAIC_TRITON_ALL_OPS_EN": lambda: os.getenv("VLLM_QAIC_TRITON_ALL_OPS_EN", "0")
     == "1",
+    # Log the per-layer wall time of the Hexagon GDN core. Debug aid only.
+    "VLLM_QAIC_GDN_TIMING": lambda: os.getenv("VLLM_QAIC_GDN_TIMING", "0") == "1",
 }
 
 # Per-op Triton flags default to VLLM_QAIC_TRITON_ALL_OPS_EN (read once, when
@@ -140,6 +149,10 @@ qaic_environment_variables.update(
         == "1",
         "VLLM_QAIC_TRITON_MOE_SUM": lambda: os.getenv(
             "VLLM_QAIC_TRITON_MOE_SUM", "1" if _triton_all_ops_en else "0"
+        )
+        == "1",
+        "VLLM_QAIC_TRITON_GDN": lambda: os.getenv(
+            "VLLM_QAIC_TRITON_GDN", "1" if _triton_all_ops_en else "0"
         )
         == "1",
     }
