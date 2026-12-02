@@ -24,6 +24,20 @@ from vllm import SamplingParams
     }
 )
 class TestQaicSamplers:
+    def test_logprobs_need_return_pdfs(
+        self, qaic_model, sample_prompts, override_qaic_config
+    ):
+        cfg = override_qaic_config or {}
+        if str(cfg.get("aic_include_sampler", "")).lower() not in ("true", "1"):
+            pytest.skip("On-device sampling only")
+        returns_logprobs = str(cfg.get("aic_return_pdfs", "")).lower() in ("true", "1")
+        _, logprobs = qaic_model.generate(
+            sample_prompts[:2],
+            SamplingParams(temperature=0.0, max_tokens=4, logprobs=2),
+            return_logprobs=True,
+        )
+        assert any(logprobs) == returns_logprobs
+
     def test_presence_penalty(self, qaic_model, sample_prompts):
         prompt = sample_prompts[:4]
         outputDict = {p: [] for p in prompt}

@@ -389,6 +389,11 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         sampling_metadata.max_num_logprobs,
                         token_ids=tokens_tensor[: logits.shape[0]].reshape(-1),
                     )
+            elif sampling_metadata.max_num_logprobs is not None:
+                logger.warning_once(
+                    "Logprobs with on-device sampling need aic_return_pdfs=true; "
+                    "requests that ask for them get none."
+                )
             return SamplerOutput(
                 tokens_tensor[: logits.shape[0]],
                 logprobs_tensors,

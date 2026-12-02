@@ -1328,7 +1328,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
             out=params["top_ks"][:num_reqs, 0],
         )
         for slot, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
-            params["min_ps"][slot, 0] = self.requests[req_id].sampling_params.min_p
+            sampling = self.requests[req_id].sampling_params
+            params["min_ps"][slot, 0] = sampling.min_p
+            if sampling.frequency_penalty:
+                logger.warning_once(
+                    "frequency_penalty is not supported by the QEff sampler and is "
+                    "ignored with on-device sampling."
+                )
 
         # Refresh draws in place every step using each active slot's generator.
         for slot in range(num_reqs):
@@ -1363,12 +1369,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
 
     def _dummy_ods_sampling_params(self, batch_size: int) -> dict[str, np.ndarray]:
         scalar_shape = (batch_size, 1)
+        # Neutral warmup values: zero top-p or penalties yield inf/0 sampler logits.
         return {
             "temperatures": np.ones(scalar_shape, dtype=np.float32),
-            "top_ks": np.ones(scalar_shape, dtype=np.int32),
-            "top_ps": np.zeros(scalar_shape, dtype=np.float32),
+            "top_ks": np.full(scalar_shape, self.model.max_top_k_ids, dtype=np.int32),
+            "top_ps": np.ones(scalar_shape, dtype=np.float32),
             "min_ps": np.zeros(scalar_shape, dtype=np.float32),
-            "repetition_penalties": np.zeros(scalar_shape, dtype=np.float32),
+            "repetition_penalties": np.ones(scalar_shape, dtype=np.float32),
             "presence_penalties": np.zeros(scalar_shape, dtype=np.float32),
             "random_numbers": np.random.default_rng(0)
             .random((batch_size, self.model.max_top_k_ids))
@@ -2144,8 +2151,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
             self.model.disagg_dummy_run()
             return
         if self.model.is_vision_encoder:
-            return
-        if self.model.return_pdfs:
             return
 
         # Decode (SpD-aware: allocate max_decode_tokens per request)

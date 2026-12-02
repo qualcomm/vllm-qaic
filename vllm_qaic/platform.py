@@ -491,7 +491,11 @@ class QaicPlatform(Platform):
             override_qaic_config = {}
             additional_config["override_qaic_config"] = override_qaic_config
         # _clean_config maps only lowercase true/false; "False" or "no" stay truthy.
-        for flag in ("aic_include_sampler", "aic_include_guided_decoding"):
+        for flag in (
+            "aic_include_sampler",
+            "aic_include_guided_decoding",
+            "aic_return_pdfs",
+        ):
             if isinstance(override_qaic_config.get(flag), str):
                 override_qaic_config[flag] = override_qaic_config[flag].lower() in (
                     "true",
@@ -760,6 +764,10 @@ class QaicPlatform(Platform):
                 vllm_config.kv_transfer_config
                 and vllm_config.kv_transfer_config.kv_role != "kv_consumer"
             ), "On-device sampling with disaggregated serving requires kv_consumer role"
+            assert not vllm_config.cache_config.enable_prefix_caching, (
+                "On-device sampling does not support prefix caching yet; "
+                "disable enable_prefix_caching"
+            )
 
         # Disaggregated prefill/decode is supported standalone for now
         if vllm_config.kv_transfer_config:

@@ -231,6 +231,7 @@ def _sampling_request(req_id, temperature, top_k=-1, min_p=0.1):
             min_p=min_p,
             repetition_penalty=1.2,
             presence_penalty=0.3,
+            frequency_penalty=0.0,
         ),
     )
 
