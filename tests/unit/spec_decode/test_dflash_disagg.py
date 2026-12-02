@@ -292,7 +292,9 @@ def platform_config(monkeypatch):
     monkeypatch.setattr(QaicPlatform, "is_aot", True)
     return SimpleNamespace(
         speculative_config=SimpleNamespace(
-            method="dflash", max_num_new_slots_for_drafting=16
+            method="dflash",
+            max_num_new_slots_for_drafting=16,
+            uses_dynamic_speculative_decoding=lambda: False,
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="future_dense"),
@@ -332,7 +334,6 @@ def platform_config(monkeypatch):
         ("model_config", "is_moe", True, "dense attention"),
         ("model_config", "is_hybrid", True, "dense attention"),
         ("model_config", "is_attention_free", True, "dense attention"),
-        ("scheduler_config", "async_scheduling", True, "synchronous"),
         (
             "kv_transfer_config",
             "kv_connector",
@@ -347,6 +348,12 @@ def test_disaggregation_rejects_unsupported_configuration(
     setattr(getattr(platform_config, section), field, value)
     with pytest.raises(ValueError, match=message):
         QaicPlatform.check_and_update_config(platform_config)
+
+
+def test_disaggregation_uses_common_aot_sync_fallback(platform_config):
+    platform_config.scheduler_config.async_scheduling = True
+    QaicPlatform.check_and_update_config(platform_config)
+    assert platform_config.scheduler_config.async_scheduling is False
 
 
 @pytest.mark.parametrize(
@@ -420,7 +427,9 @@ def test_dflash_uses_common_prefix_cache_and_multimodal_checks(platform_config):
 @pytest.mark.parametrize("method", [None, "ngram", "draft_model", "suffix"])
 def test_dflash_guards_do_not_restrict_other_methods(platform_config, method):
     platform_config.speculative_config = (
-        SimpleNamespace(method=method) if method else None
+        SimpleNamespace(method=method, uses_dynamic_speculative_decoding=lambda: False)
+        if method
+        else None
     )
     platform_config.model_config.is_moe = True
     platform_config.model_config.is_hybrid = True

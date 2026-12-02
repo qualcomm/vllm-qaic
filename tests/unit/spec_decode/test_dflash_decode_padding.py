@@ -112,6 +112,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         synchronize_input_prep=nullcontext,
         execute_model_state=None,
         _update_states=lambda *args: None,
+        _strip_waiting_spec_padding=QaicModelRunnerAoT._strip_waiting_spec_padding,
         _determine_active_k=lambda *args: 15,
         _calc_spec_decode_metadata=lambda *args: None,
         is_kv_consumer=consumer,
