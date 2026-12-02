@@ -8,6 +8,8 @@ QAIC-specific environment variables that control plugin behavior.
 |----------|------|---------|-------------|
 | `VLLM_QAIC_COMPILER_ARGS` | str | None | Extra arguments passed to the QAIC compiler during QPC compilation |
 | `VLLM_QAIC_DFS_EN` | bool | True | Enable/disable DFS (Dynamic Frequency Scaling) on the device |
+| `VLLM_QAIC_FP8_BLOCK_MM_DISABLE` | bool | False | Force block-scaled FP8 linear layers onto the PyTorch path, bypassing the fused NSP kernel. Escape hatch for A/B comparison |
+| `VLLM_QAIC_FP8_BLOCK_MM_MAX_M` | int | 32 | Largest `M` routed to the fused block-scaled FP8 NSP kernel. Above this the compute-bound PyTorch/HMX path is used |
 | `VLLM_QAIC_MAX_CPU_THREADS` | int | None | Maximum CPU threads for host-side processing |
 | `VLLM_QAIC_MOS` | int | None | MOS (Memory Operating State) setting for the device |
 | `VLLM_QAIC_NUM_CORES` | int | None | Number of NSP cores to allocate per device (overrides `additional_config`) |
@@ -23,8 +25,7 @@ QAIC-specific environment variables that control plugin behavior.
 | `QEFF_HOME` | QEfficient cache directory (default: `~/.cache/qefficient/`) |
 | `QAIC_DEVICE_LOG_LEVEL` | Device-level log verbosity |
 | `QAIC_DEBUG` | Enable QAIC debug logging (`0` or `1`) |
-| `VLLM_TORCH_PROFILER_DIR` | Output directory for profiling data. Enables `torch_qaic.profile.ProfileForwardWithSampling` device-level latency tracing in the QAIC model runner. |
-| `LD_PRELOAD` | If set to include `libiomp5.so`, triggers automatic OpenMP tuning (`KMP_BLOCKTIME=1`, `KMP_TPAUSE=0`) for CPU-bound SpD proposers in AOT mode — see [Speculative Decoding](../features/speculative_decoding.md) |
+| `VLLM_TORCH_QAIC_PROFILER_DIR` | Output directory for device-level (LRT) profiling data. Enables `torch_qaic.profile.ProfileForwardWithSampling` latency tracing in the PyT model runner. For host-side profiling use the `--profiler-config` server argument instead; see [Profiling](../../developer_guide/profiling.md). |
 
 ## torch.compile (PYT Mode)
 
@@ -57,7 +58,7 @@ vllm serve <model> --enforce-eager
 export VLLM_QAIC_QPC_PATH=/path/to/compiled/qpc_dir
 
 # Enable device-level profiling
-export VLLM_TORCH_PROFILER_DIR=/tmp/my_profiles
+export VLLM_TORCH_QAIC_PROFILER_DIR=/tmp/my_profiles
 
 # Limit to specific devices
 export QAIC_VISIBLE_DEVICES=0,1,2,3

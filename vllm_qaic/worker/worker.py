@@ -58,6 +58,7 @@ from vllm.v1.worker.gpu_worker import (
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.worker_base import WorkerBase
 from vllm.v1.worker.worker_base import CompilationTimes
+from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_qaic.worker.model_runner import (
     QaicModelRunnerAoT,
@@ -151,7 +152,7 @@ class QaicWorker(WorkerBase):
             return None
 
         tp_rank = get_tp_group().rank_in_group
-        return {tp_rank: metadata}
+        return {(0, tp_rank): metadata}
 
     @torch.inference_mode()
     def sample_tokens(
@@ -224,6 +225,15 @@ class QaicWorkerPyt(QaicWorker):
         from vllm_qaic.ops import register_qaic_customop
 
         register_qaic_customop()
+
+        # The SpD rejection-sampler shim must be active in this (worker)
+        # process, where sampling runs; install() is idempotent.
+        if self.speculative_config is not None:
+            from vllm_qaic.v1.sample.rejection_sampler_shim import (
+                install as install_rejection_sampler_shim,
+            )
+
+            install_rejection_sampler_shim()
 
     def annotate_profile(self, scheduler_output):
         # adapted from v1/worker/gpu_worker.py
@@ -344,6 +354,12 @@ class QaicWorkerPyt(QaicWorker):
         set_random_seed(self.model_config.seed)
 
         self._configure_thread_parallelism()
+
+        # Modular fused-MoE kernels allocate their temporary activation
+        # buffers through vLLM's process-local WorkspaceManager. CUDA and XPU
+        # workers initialize it during init_device(); do the same for QAIC
+        # eager execution before constructing the model runner.
+        init_workspace_manager(self.device)
 
         # Construct the model runner
         self.model_runner: QaicModelRunnerPyt = QaicModelRunnerPyt(
@@ -724,6 +740,11 @@ class QaicWorkerPyt(QaicWorker):
 
 
 class QaicWorkerAoT(QaicWorker):
+    def _expected_num_gpu_blocks(self) -> int:
+        if self.cache_config.num_gpu_blocks_override:
+            return self.cache_config.num_gpu_blocks_override
+        return self.scheduler_config.max_num_seqs + 1
+
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
         self.cache_config.num_cpu_blocks = num_cpu_blocks
         # disable sliding window
@@ -733,7 +754,8 @@ class QaicWorkerAoT(QaicWorker):
         if not self.cache_config.enable_prefix_caching:
             self.cache_config.num_gpu_blocks = num_gpu_blocks
             # Sanity check: AOT requires exact block count; eager is flexible
-            assert num_gpu_blocks == self.scheduler_config.max_num_seqs + 1
+            expected_num_gpu_blocks = self._expected_num_gpu_blocks()
+            assert num_gpu_blocks == expected_num_gpu_blocks
             return
         else:
             raise NotImplementedError("prefix caching is not supported on QAIC in V1")
@@ -820,11 +842,7 @@ class QaicWorkerAoT(QaicWorker):
         pass
 
     def determine_available_memory(self) -> int:
-        num_gpu_blocks = (
-            self.cache_config.num_gpu_blocks_override
-            if self.cache_config.num_gpu_blocks_override
-            else self.scheduler_config.max_num_seqs
-        ) + 1
+        num_gpu_blocks = self._expected_num_gpu_blocks()
         # adapted from get_uniform_page_size
         page_sizes = set(
             layer.page_size_bytes for layer in self.get_kv_cache_spec().values()

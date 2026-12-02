@@ -17,6 +17,8 @@ from vllm.envs import (
 if TYPE_CHECKING:
     VLLM_QAIC_COMPILER_ARGS: str | None = None
     VLLM_QAIC_DFS_EN: bool = True
+    VLLM_QAIC_FP8_BLOCK_MM_DISABLE: bool = False
+    VLLM_QAIC_FP8_BLOCK_MM_MAX_M: int = 32
     VLLM_QAIC_MAX_CPU_THREADS: int | None = None
     VLLM_QAIC_MOS: int | None = None
     VLLM_QAIC_NUM_CORES: int | None = None
@@ -31,13 +33,14 @@ if TYPE_CHECKING:
     # Per-operator opt-in flags: dispatch the CustomOp forward_oot to the
     # corresponding vLLM Triton kernel
     VLLM_QAIC_TRITON_RMS_NORM: bool = False
+    VLLM_QAIC_TRITON_RMS_NORM_GATED: bool = False
     VLLM_QAIC_TRITON_MM_ENCODER_ATTENTION: bool = False
     VLLM_QAIC_TRITON_MROTARY_EMBEDDING: bool = False
     # Repurpose vLLM's SWIGLUSTEP Triton kernel (swiglustep_and_mul_triton) as
     # plain SiluAndMul (limit=+inf); routes the SwiGLU MLP activation to Triton.
     VLLM_QAIC_TRITON_SILU_AND_MUL: bool = False
-    # Route the unquantized fused-MoE forward to vLLM's hand-written Triton
-    # fused-MoE kernel (fused_experts -> fused_moe_kernel)
+    # Route unquantized fused MoE and GPT-OSS MXFP4 experts through their
+    # upstream Triton kernels.
     VLLM_QAIC_TRITON_FUSED_MOE: bool = False
     # Route the unquantized linear/GEMM family (QKV/Column/Row/MergedColumn
     # ParallelLinear, ParallelLMHead, LogitsProcessor matmul) to vLLM's
@@ -62,6 +65,17 @@ if TYPE_CHECKING:
 qaic_environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_QAIC_COMPILER_ARGS": lambda: os.getenv("VLLM_QAIC_COMPILER_ARGS", None),
     "VLLM_QAIC_DFS_EN": lambda: maybe_convert_bool(os.getenv("VLLM_QAIC_DFS_EN", None)),
+    # Force the block-scaled FP8 linear layer onto the PyTorch path, bypassing
+    # the fused NSP kernel. Escape hatch for debugging / A-B comparison.
+    "VLLM_QAIC_FP8_BLOCK_MM_DISABLE": lambda: bool(
+        int(os.getenv("VLLM_QAIC_FP8_BLOCK_MM_DISABLE", "0"))
+    ),
+    # Largest M routed to the fused block-scaled FP8 NSP kernel. The kernel is
+    # HVX-only and targets bandwidth-bound decode shapes; above this the
+    # compute-bound PyTorch/HMX path wins.
+    "VLLM_QAIC_FP8_BLOCK_MM_MAX_M": lambda: int(
+        os.getenv("VLLM_QAIC_FP8_BLOCK_MM_MAX_M", "32")
+    ),
     "VLLM_QAIC_MAX_CPU_THREADS": lambda: maybe_convert_int(
         os.getenv("VLLM_QAIC_MAX_CPU_THREADS", None)
     ),
@@ -88,6 +102,10 @@ qaic_environment_variables.update(
     {
         "VLLM_QAIC_TRITON_RMS_NORM": lambda: os.getenv(
             "VLLM_QAIC_TRITON_RMS_NORM", "1" if _triton_all_ops_en else "0"
+        )
+        == "1",
+        "VLLM_QAIC_TRITON_RMS_NORM_GATED": lambda: os.getenv(
+            "VLLM_QAIC_TRITON_RMS_NORM_GATED", "1" if _triton_all_ops_en else "0"
         )
         == "1",
         "VLLM_QAIC_TRITON_MM_ENCODER_ATTENTION": lambda: os.getenv(

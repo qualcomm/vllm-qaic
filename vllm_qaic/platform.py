@@ -9,12 +9,16 @@ import importlib
 import importlib.util
 import json
 import os
+import regex as re
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm_qaic.logger import init_logger
 from vllm.platforms import Platform, PlatformEnum
+from vllm.platforms.interface import CpuArchEnum
 from vllm.utils.import_utils import PlaceholderModule
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -28,10 +32,25 @@ from .utils import (
 )
 
 try:
-    import torch_qaic
     import torch_qaic.qaic as qaic
 except ImportError:
     qaic = PlaceholderModule("qaic")
+
+# Imported here so the SDK fallback path lands on sys.path for the other
+# modules that import qaicrt. Device queries from this module go through
+# _query_qaic_device_info instead (see there for why).
+try:
+    import qaicrt  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name != "qaicrt":
+        raise
+
+    import platform
+
+    qaic_sdk_path = f"/opt/qti-aic/dev/lib/{platform.machine()}"
+    if qaic_sdk_path not in sys.path:
+        sys.path.append(qaic_sdk_path)
+    import qaicrt
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -54,6 +73,123 @@ DYNAMIC_RESOLUTION_MODELS = [
 # vllm.triton_utils resolves vllm.platforms.current_platform, which is still
 # being initialized (it is what imports this module).
 _HAS_TRITON: bool = importlib.util.find_spec("triton") is not None
+
+# AIC hardware versions reported by qaicrt QDevInfo.devData.hwVersion.
+AIC_HW_VERSION_AI100: int = 0x20000
+AIC_HW_VERSION_AI200: int = 0x30200
+_KNOWN_AIC_HW_VERSIONS: dict[int, str] = {
+    AIC_HW_VERSION_AI100: "AI100",
+    AIC_HW_VERSION_AI200: "AI200",
+}
+
+# Model dtypes per AIC hardware version. The first entry is what vLLM picks
+# for dtype="auto" when the checkpoint is fp32 or its dtype is not listed.
+_AIC_HW_SUPPORTED_DTYPES: dict[int, list[torch.dtype]] = {
+    AIC_HW_VERSION_AI100: [torch.float16, torch.float32],
+    AIC_HW_VERSION_AI200: [torch.float16, torch.float32, torch.bfloat16],
+}
+# Used when the hardware version cannot be determined: no native BF16.
+_DEFAULT_SUPPORTED_DTYPES: list[torch.dtype] = [torch.float16, torch.float32]
+
+# Run in a separate interpreter by _query_qaic_device_info. argv: QID, then the
+# directory the parent imported qaicrt from.
+_QAIC_DEVICE_INFO_SCRIPT = """
+import json
+import sys
+
+sys.path.insert(0, sys.argv[2])
+try:
+    import qaicrt
+
+    status, info = qaicrt.Util().getDeviceInfo(int(sys.argv[1]))
+    if status != qaicrt.QStatus.QS_SUCCESS:
+        out = {"error": f"getDeviceInfo returned {status}"}
+    else:
+        out = {
+            "hw_version": int(info.devData.hwVersion),
+            "nsp_total": int(info.devData.resourceInfo.nspTotal),
+        }
+except Exception as exc:
+    out = {"error": f"{type(exc).__name__}: {exc}"}
+print(json.dumps(out), flush=True)
+"""
+_QAIC_DEVICE_INFO_TIMEOUT_S = 60
+
+
+@functools.cache
+def _query_qaic_device_info(device_id: int) -> dict[str, int]:
+    """Return {"hw_version", "nsp_total"} for QID ``device_id``.
+
+    qaicrt.Util().getDeviceInfo() opens the device node and keeps it open for
+    the life of the process; qaicrt has no API to close it. vLLM forks
+    EngineCore from this process, and the child then reuses the inherited
+    handle instead of opening its own. NSPs that EngineCore reserves through
+    that handle are only released when the last reference to it is closed, so
+    the parent keeps them pinned after EngineCore exits and the next engine on
+    that device fails with QAIC_ERROR_NSP_ALLOC_FAILED.
+
+    Running the query in a short-lived interpreter keeps the handle out of this
+    process: it is closed when the child exits. A plain subprocess is used
+    rather than multiprocessing spawn, which would re-import the caller's
+    __main__. The child inherits the environment, so QAIC_VISIBLE_DEVICES
+    numbering matches this process. Successful results are cached per QID;
+    failures raise RuntimeError and are not cached.
+    """
+    qaicrt_dir = os.path.dirname(os.path.abspath(qaicrt.__file__))
+    cmd = [sys.executable, "-c", _QAIC_DEVICE_INFO_SCRIPT, str(device_id), qaicrt_dir]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_QAIC_DEVICE_INFO_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"QAIC device info query for QID {device_id}: {exc}"
+        ) from exc
+
+    lines = proc.stdout.strip().splitlines()
+    try:
+        result = json.loads(lines[-1]) if lines else None
+    except json.JSONDecodeError:
+        result = None
+    if proc.returncode != 0 or not isinstance(result, dict):
+        stderr_tail = proc.stderr.strip()[-500:]
+        raise RuntimeError(
+            f"QAIC device info query for QID {device_id} exited with "
+            f"{proc.returncode}: {stderr_tail or proc.stdout.strip()[-500:]}"
+        )
+    if "error" in result:
+        raise RuntimeError(
+            f"QAIC device info query for QID {device_id} failed: {result['error']}"
+        )
+    return {
+        "hw_version": int(result["hw_version"]),
+        "nsp_total": int(result["nsp_total"]),
+    }
+
+
+def _first_device_id(value) -> int | None:
+    """Return the first QID of a device_group/device_ids/device_id value.
+
+    Accepts the same shapes as qaic_utils._clean_config: an int, a list of
+    ints or numeric strings, or a string such as "[0,1]" or "0,1".
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        match = re.search(r"\d+", value)
+        return int(match.group()) if match else None
+    if isinstance(value, (list, tuple)) and value:
+        try:
+            return int(value[0])
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 @functools.cache
@@ -106,18 +242,107 @@ class QaicPlatform(Platform):
     worker_cls_pkg_root = "vllm_qaic.worker.worker"
     worker_cls = worker_cls_pkg_root + "." + worker_cls_name
     device_communicator_cls = "vllm_qaic.distributed.communicator.QAicCommunicator"
+    # EngineArgs.additional_config, captured by patch_engine_args before
+    # ModelConfig is built so supported_dtypes can pick the target device.
+    _engine_additional_config: dict | None = None
 
     @classmethod
     def get_punica_wrapper(cls) -> str:
         return "vllm.lora.punica_wrapper.punica_cpu.PunicaWrapperCPU"
 
+    @staticmethod
+    @functools.cache
+    def get_hw_version(device_id: int = 0) -> int | None:
+        """Return the AIC hardware version of QID ``device_id`` via qaicrt.
+
+        AI100 reports 0x20000 (AIC_HW_VERSION_AI100) and AI200 reports 0x30200
+        (AIC_HW_VERSION_AI200). Queried through qaicrt, in a short-lived
+        subprocess (see _query_qaic_device_info), so it works in both AOT and
+        eager mode. The result is cached per device_id, including None, which
+        means the runtime query failed or the device was unavailable.
+        """
+        try:
+            hw_version = _query_qaic_device_info(device_id)["hw_version"]
+        except Exception as exc:
+            logger.warning("get_hw_version: could not query QID %s: %s", device_id, exc)
+            return None
+
+        if hw_version not in _KNOWN_AIC_HW_VERSIONS:
+            logger.warning(
+                "get_hw_version: unknown AIC hardware version %#x on QID %s",
+                hw_version,
+                device_id,
+            )
+        else:
+            logger.info(
+                "Detected %s (AIC hardware version %#x) on QID %s",
+                _KNOWN_AIC_HW_VERSIONS[hw_version],
+                hw_version,
+                device_id,
+            )
+        return hw_version
+
+    @classmethod
+    def set_engine_additional_config(cls, additional_config) -> None:
+        """Record EngineArgs.additional_config ahead of ModelConfig creation.
+
+        Called by patch_engine_args. A JSON/Python-literal string is parsed
+        the same way check_and_update_config does; anything unparsable is
+        dropped here and left for check_and_update_config to reject.
+        """
+        cfg = additional_config
+        if isinstance(cfg, str):
+            try:
+                cfg = json.loads(cfg)
+            except json.JSONDecodeError:
+                try:
+                    cfg = ast.literal_eval(cfg)
+                except (ValueError, SyntaxError):
+                    cfg = None
+        cls._engine_additional_config = cfg if isinstance(cfg, dict) else None
+
+    @classmethod
+    def get_hw_query_device_id(cls, additional_config: dict | None = None) -> int:
+        """Return the qaicrt QID whose hardware version decides model dtypes.
+
+        QIDs are those qaicrt sees in this process: when QAIC_VISIBLE_DEVICES
+        is set, qaicrt renumbers the visible devices from 0.
+
+        PyT ignores device_group; torch_qaic's qaic:0 is the first visible
+        device, i.e. QID 0. AoT loads the QPC on device_group, which already
+        holds QIDs in that space, so this is its first entry, taking
+        override_qaic_config over the top-level additional_config (as the
+        worker does), else QID 0.
+
+        additional_config defaults to the one captured from EngineArgs.
+        """
+        if not cls.is_aot:
+            return 0
+        cfg = additional_config
+        if cfg is None:
+            cfg = cls._engine_additional_config or {}
+        override = cfg.get("override_qaic_config")
+        if not isinstance(override, dict):
+            override = {}
+        candidates = [
+            override.get(key) for key in ("device_group", "device_ids", "device_id")
+        ]
+        candidates.append(cfg.get("device_group"))
+        for value in candidates:
+            if value is None:
+                continue
+            device_id = _first_device_id(value)
+            if device_id is not None:
+                return device_id
+        return 0
+
     @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
         cls.device_type = "qaic"
-        # Adapt the patch here.
-        from vllm_qaic import patch  # noqa: F401
-
+        # Rebind vllm.triton_utils before general patches import upstream
+        # modules that may copy its Triton symbols into their own namespace.
         if not cls.is_aot:
+            import vllm_qaic.patch.patch_empty_cache  # noqa
             import vllm_qaic.patch.patch_qaic_triton_import  # noqa
 
         # gpt_oss_mxfp4 is only supported in eager mode: AOT compilation has
@@ -127,10 +352,10 @@ class QaicPlatform(Platform):
             and QAIC_GPT_OSS_MXFP4_METHOD not in cls.supported_quantization
         ):
             cls.supported_quantization.append(QAIC_GPT_OSS_MXFP4_METHOD)
+        # Adapt the remaining patches after the eager Triton bindings exist.
+        from vllm_qaic import patch  # noqa: F401
 
         if parser is not None:  # For synchronous vLLM engine
-            # disable prefix caching as QAIC backend plugin does not support it
-            parser.set_defaults(enable_prefix_caching=False)
             # add mxfp6 to quantization methods list
             quant_action = parser._option_string_actions.get("--quantization")
             if (
@@ -160,6 +385,13 @@ class QaicPlatform(Platform):
                 QaicGptOssMxfp4Config,
             )
 
+            from vllm.model_executor.models import ModelRegistry
+
+            ModelRegistry.register_model(
+                "Qwen3_5MoeForConditionalGeneration",
+                "vllm_qaic.ops.gdn_qaic:QaicQwen3_5MoeForConditionalGeneration",
+            )
+
     @classmethod
     def import_kernels(cls) -> None:
         # QAIC has no CUDA kernels. Skip all kernel imports — importing vllm._C
@@ -175,8 +407,15 @@ class QaicPlatform(Platform):
 
     @property
     def supported_dtypes(self) -> list[torch.dtype]:
-        # check_and_update_config restricts native BF16 to AI200 configurations.
-        return [torch.float16, torch.float32, torch.bfloat16]
+        # Read by ModelConfig to resolve dtype="auto", before
+        # check_and_update_config runs. AI100 has no native BF16, so a BF16
+        # checkpoint resolves to FP16 there; AI200 keeps BF16.
+        # Index 0 is vLLM's preferred dtype: fp32 checkpoints are downcast to
+        # it, and unsupported checkpoint dtypes fall back to it.
+        hw_version = self.get_hw_version(self.get_hw_query_device_id())
+        if hw_version is None:
+            return list(_DEFAULT_SUPPORTED_DTYPES)
+        return list(_AIC_HW_SUPPORTED_DTYPES.get(hw_version, _DEFAULT_SUPPORTED_DTYPES))
 
     @classmethod
     def is_aot_inference(cls) -> bool:
@@ -185,6 +424,54 @@ class QaicPlatform(Platform):
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
         return "qaic"
+
+    @classmethod
+    def discover_numa_topology(cls) -> list[list[int]]:
+        """Discover NUMA topology for NIXL KV-load worker placement."""
+        sys_node = "/sys/devices/system/node"
+        sys_cpu = "/sys/devices/system/cpu"
+        if not (os.path.exists(sys_node) and os.path.exists(sys_cpu)):
+            return []
+
+        use_highest_sibling = cls.get_cpu_architecture() == CpuArchEnum.X86
+        try:
+            nodes = os.listdir(sys_node)
+        except OSError:
+            return []
+        core_groups: list[list[int]] = []
+        for node in nodes:
+            if not node.startswith("node") or not node[4:].isdigit():
+                continue
+            node_path = f"{sys_node}/{node}"
+            seen_phys: set[int] = set()
+            try:
+                cpus = os.listdir(node_path)
+            except OSError:
+                continue
+            for cpu in cpus:
+                if not cpu.startswith("cpu") or not cpu[3:].isdigit():
+                    continue
+                cpu_id = int(cpu[3:])
+                path = f"{sys_cpu}/cpu{cpu_id}/topology/thread_siblings_list"
+                try:
+                    with open(path) as f:
+                        siblings: list[int] = []
+                        for part in f.read().strip().split(","):
+                            if "-" in part:
+                                start, end = map(int, part.split("-"))
+                                siblings.extend(range(start, end + 1))
+                            else:
+                                siblings.append(int(part))
+                except (OSError, ValueError):
+                    siblings = [cpu_id]
+                if not siblings:
+                    siblings = [cpu_id]
+                phys = max(siblings) if use_highest_sibling else min(siblings)
+                seen_phys.add(phys)
+
+            if seen_phys:
+                core_groups.append(list(seen_phys))
+        return core_groups
 
     @classmethod
     def get_device_uuid(cls, device_id: int = 0) -> str:
@@ -211,62 +498,29 @@ class QaicPlatform(Platform):
         return False
 
     @classmethod
+    def support_hybrid_kv_cache(cls) -> bool:
+        """Enable hybrid caches for the upstream eager model runner."""
+        # TODO: Return True unconditionally once AOT supports hybrid KV cache.
+        return not cls.is_aot_inference()
+
+    @classmethod
     @functools.cache
     def get_num_cores(cls, device_id: int = 0) -> int:
-        if not cls.is_aot:
-            return torch_qaic.qaic.get_device_info(device_id).num_cores
-        raise NotImplementedError(
-            "get_num_cores is only supported in eager (non-AOT) mode"
-        )
+        return _query_qaic_device_info(device_id)["nsp_total"]
 
     @classmethod
-    @functools.cache
     def get_num_hvx_threads(cls, device_id: int = 0) -> int:
-        if not cls.is_aot:
-            return torch_qaic.qaic.get_device_info(device_id).per_core_hvx_thread_count
-        raise NotImplementedError(
-            "get_num_hvx_threads is only supported in eager (non-AOT) mode"
-        )
+        """Return the number of HVX threads per NSP core based on the device.
 
-    @classmethod
-    @functools.cache
-    def is_ai100_device(cls, device_id: int = 0) -> bool | None:
-        """Return True on AI100, False on non-AI100, None if undetectable.
-
-        AOT only: the AOT compiler rejects a BF16 custom-IO config on AI100, so
-        the QPC build needs to know the part. Eager mode has no QPC compile, so
-        this returns None there and the dtype is left untouched.
-
-        Native BF16 is an AI200-only contract; AI100 reports its PCI device
-        name as "Device a100". Queried through qaicrt because torch_qaic (and
-        get_device_info) is unavailable in AOT. None means the runtime could
-        not be queried — no SDK on the host, or the device is unavailable — so
-        callers should leave the dtype untouched rather than assume a part.
+        AIC version: AI100 : 0x20000 has 4 HVX threads per NSP core
+        AIC version: AI200 : 0x30200 has 8 HVX threads per NSP core
         """
-        if not cls.is_aot:
-            return None
-        try:
-            try:
-                from qaicrt import QStatus, Util as qaic_util
-            except ImportError:
-                import platform as _platform
-                import sys
-
-                sys.path.append(f"/opt/qti-aic/dev/lib/{_platform.machine()}")
-                from qaicrt import QStatus, Util as qaic_util
-
-            status, dev_info = qaic_util().getDeviceInfo(device_id)
-            if status != QStatus.QS_SUCCESS:
-                logger.warning(
-                    "is_ai100_device: getDeviceInfo(%s) returned %s", device_id, status
-                )
-                return None
-            return "a100" in dev_info.pciInfo.devicename.lower()
-        except Exception as exc:
-            logger.warning(
-                "is_ai100_device: could not query device %s: %s", device_id, exc
-            )
-            return None
+        hw_version = cls.get_hw_version(device_id)
+        if hw_version == AIC_HW_VERSION_AI100:
+            return 4
+        if hw_version == AIC_HW_VERSION_AI200:
+            return 8
+        raise RuntimeError(f"Unsupported AIC version {hw_version} for QID {device_id}")
 
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
@@ -288,9 +542,10 @@ class QaicPlatform(Platform):
 
     @classmethod
     def set_device(cls, device: torch.device):
-        # Not Implemented for aot
+        # Not Implemented for aot but Nixl/UCX initialisation calls this method as
+        # UCX might disable NVLINK in case of CUDA if this parameter is not set
         if isinstance(qaic, PlaceholderModule):
-            raise NotImplementedError
+            return
         # for eager mode
         qaic.set_device(device)
 
@@ -311,7 +566,37 @@ class QaicPlatform(Platform):
         pass
 
     @classmethod
+    def _check_aot_speculative_config(cls, vllm_config: VllmConfig) -> None:
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        if speculative_config.uses_dynamic_speculative_decoding():
+            # The decode QPCs are compiled for a fixed num_speculative_tokens.
+            raise ValueError(
+                "Dynamic speculative decoding "
+                "(num_speculative_tokens_per_batch_size) is not supported on "
+                "QAIC backend."
+            )
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.async_scheduling:
+            # AOT SpD only supports synchronous scheduling: the runner does not
+            # apply upstream's async draft-count corrections. vLLM >= 0.30 also
+            # enables async by default for draft_model and dflash.
+            logger.warning_once(
+                "QAIC AOT speculative decoding (%s) does not support async "
+                "scheduling; Falling back to non-async scheduling.",
+                speculative_config.method,
+            )
+            scheduler_config.async_scheduling = False
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        if _HAS_TRITON and not cls.is_aot:
+            if "QAIC_NUM_CORES" not in os.environ:
+                os.environ.setdefault("QAIC_NUM_CORES", str(cls.get_num_cores()))
+            if "QAIC_NUM_THREADS" not in os.environ:
+                os.environ.setdefault(
+                    "QAIC_NUM_THREADS", str(cls.get_num_hvx_threads())
+                )
         additional_config = vllm_config.additional_config
         device_config = vllm_config.device_config
         if additional_config:
@@ -396,17 +681,6 @@ class QaicPlatform(Platform):
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config
 
-        # Native BF16 is an AI200-only contract; never silently downcast it.
-        # if (
-        #     model_config.dtype == torch.bfloat16
-        #     and override_qaic_config.get("aic_hw_version") != "ai200"
-        # ):
-        #     raise ValueError(
-        #         "QAIC native bfloat16 requires "
-        #         "additional_config.override_qaic_config.aic_hw_version='ai200'. "
-        #         "BF16 must not be converted to float16 on AI100."
-        #     )
-
         assert not (vllm_config.lora_config and vllm_config.speculative_config), (
             "LORA with SPD is not yet supported for QAIC backend"
         )
@@ -435,15 +709,52 @@ class QaicPlatform(Platform):
 
         if not cls.is_aot:
             # TODO: Re-enable JIT warmup once QAIC JIT support is fully onboarded.
+            # Note: upstream's rejection-sampler warmup declares fp64 uniforms,
+            # which QAIC does not support.
             vllm_config.kernel_config.enable_jit_warmup = False
             assert vllm_config.kv_transfer_config is None, (
                 "QAIC eager mode does not support disaggregated serving"
             )
             if vllm_config.speculative_config:
-                raise ValueError(
-                    "Speculative decoding (SpD) is not supported in eager "
-                    "mode on QAIC. SpD requires AOT (non-eager) compilation."
-                )
+                _method = vllm_config.speculative_config.method
+                if _method not in {"ngram", "suffix"}:
+                    raise ValueError(
+                        f"Speculative decoding method {_method!r} is not "
+                        "supported in eager (PYT) mode on QAIC. "
+                        "Only 'ngram' and 'suffix' are supported. "
+                        "Draft-model SpD requires AOT compilation."
+                    )
+                # Upstream keeps k+1 recurrent-state slots per request and
+                # resumes from slot num_accepted_tokens-1, but only for
+                # is_hybrid models, so attention-free models are unsupported
+                # upstream too. For hybrids, vLLM v0.30.0 sends a decode with
+                # zero drafts (common for ngram/suffix) down the non-spec path,
+                # which reads stale slot 0 after a multi-token accept, so greedy
+                # output diverges. Fixed upstream in vllm#56531 (first in
+                # v0.32.0), which keeps zero-draft decodes on the spec path.
+                if model_config.is_hybrid or model_config.is_attention_free:
+                    raise ValueError(
+                        "Speculative decoding is not supported in eager (PYT) "
+                        "mode on QAIC for hybrid or attention-free (recurrent "
+                        "state) models: recurrent-state speculative decoding "
+                        "is not validated on QAIC."
+                    )
+                if model_config.use_fp64_gumbel:
+                    raise ValueError(
+                        "use_fp64_gumbel is not supported with speculative "
+                        "decoding in eager (PYT) mode: QAIC has no float64."
+                    )
+                # patch_qaic_triton_import (pre_register_and_update) sets
+                # HAS_TRITON only when the Qualcomm backend is present.
+                from vllm.triton_utils import HAS_TRITON
+
+                if not HAS_TRITON:
+                    raise RuntimeError(
+                        "Speculative decoding in eager (PYT) mode on QAIC "
+                        "requires Qualcomm Triton with qcom_hexagon_backend "
+                        "for the rejection-sampler kernels. Install the "
+                        "Qualcomm Triton wheel."
+                    )
             if scheduler_config.async_scheduling:
                 logger.warning_once(
                     "QAIC eager mode does not support async scheduling; "
@@ -451,24 +762,53 @@ class QaicPlatform(Platform):
                 )
                 scheduler_config.async_scheduling = False
 
+        if cls.is_aot and vllm_config.speculative_config is not None:
+            cls._check_aot_speculative_config(vllm_config)
+
         cache_config = vllm_config.cache_config
-        if cache_config:
-            if not cls.is_aot:
-                cache_config.block_size = 16
-                # FIXME remove below hard-coding once PagedAttention is enabled
-                cache_config.enable_prefix_caching = False
+        if cache_config and cls.is_aot:
+            if cache_config.enable_prefix_caching:
+                cache_config.mamba_block_size = (
+                    model_config.max_model_len
+                )  # reset to "no-op" default
+                cache_config.mamba_cache_mode = "none"  # reset to disabled
+                # vLLM sets this flag to true if block_size is an engine param
+                if cache_config.user_specified_block_size:
+                    # Set kv_block_size/prefill_seq_len to user-defined block_size
+                    # vLLM input arguments get a higher priority
+                    if vllm_config.kv_transfer_config:
+                        override_qaic_config["kv_block_size"] = cache_config.block_size
+                    else:
+                        override_qaic_config["prefill_seq_len"] = (
+                            cache_config.block_size
+                        )
+                else:
+                    # If block_size is not set, use kv_block_size/prefill_seq_len
+                    if vllm_config.kv_transfer_config:
+                        assert override_qaic_config.get("kv_block_size") is not None, (
+                            "kv_block_size must be set when prefix caching is enabled"
+                        )
+                        cache_config.block_size = override_qaic_config.get(
+                            "kv_block_size"
+                        )
+                    else:
+                        if override_qaic_config.get("prefill_seq_len") is not None:
+                            cache_config.block_size = override_qaic_config.get(
+                                "prefill_seq_len"
+                            )
+                        else:
+                            # Keep vLLM's default when neither size is provided.
+                            override_qaic_config["prefill_seq_len"] = (
+                                cache_config.block_size
+                            )
             else:
-                if cache_config.enable_prefix_caching:
-                    cache_config.enable_prefix_caching = False
-                    cache_config.mamba_block_size = (
-                        model_config.max_model_len
-                    )  # reset to "no-op" default
-                    cache_config.mamba_cache_mode = "none"  # reset to disabled
-                    logger.warning_once(
-                        "Prefix caching is not yet supported on v1 Engine. "
-                        "Will automatically disable it."
-                    )
                 cache_config.block_size = model_config.max_model_len  # ctx_len
+            from vllm.utils.math_utils import cdiv
+
+            cache_config.num_gpu_blocks_override = (
+                cdiv(model_config.max_model_len, cache_config.block_size)
+                * scheduler_config.max_num_seqs
+            ) + 1
 
         if cls.is_aot:
             if model_config.hf_config.model_type == "whisper":

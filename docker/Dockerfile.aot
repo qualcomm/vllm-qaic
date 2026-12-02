@@ -212,7 +212,6 @@ COPY --from=uv /uv /usr/local/bin/uv
 #                              dangling symlink.
 #   UV_NO_PROGRESS=1         : suppress progress bars for clean build logs.
 #   UV_HTTP_TIMEOUT=500      : tolerate slow PyPI mirrors / large wheels.
-#   UV_INDEX_STRATEGY        : relax transitive resolution; torch is pinned separately.
 #   UV_CACHE_DIR             : matches the --mount=type=cache targets below.
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
@@ -220,7 +219,6 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_NO_PROGRESS=1 \
     UV_HTTP_TIMEOUT=500 \
-    UV_INDEX_STRATEGY=unsafe-best-match \
     UV_CACHE_DIR=/var/cache/uv
 
 # Rust toolchain from the COPY above. Not leaked into release/ci/dev/wheel —
@@ -412,6 +410,7 @@ COPY --from=release-builder ${VENV} ${VENV}
 COPY --from=release-builder /opt/uv-python /opt/uv-python
 
 ENV PATH="${VENV}/bin:${PATH}" \
+    VIRTUAL_ENV="${VENV}" \
     VLLM_PLUGINS="qaic"
 
 # ===========================================================================
@@ -457,6 +456,7 @@ COPY --from=ci-builder ${VENV} ${VENV}
 COPY --from=ci-builder /opt/uv-python /opt/uv-python
 
 ENV PATH="${VENV}/bin:${PATH}" \
+    VIRTUAL_ENV="${VENV}" \
     VLLM_PLUGINS="qaic"
 
 # ===========================================================================
@@ -544,6 +544,7 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENV PATH="${VENV}/bin:${PATH}" \
+    VIRTUAL_ENV="${VENV}" \
     VLLM_PLUGINS="qaic" \
     VENV="${VENV}"
 
