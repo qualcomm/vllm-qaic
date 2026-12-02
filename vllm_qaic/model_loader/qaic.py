@@ -651,6 +651,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                             continue
                         resharded = True
                         if kv_kind == KVCacheKind.INDEX:
+                            assert self.index_block_size is not None, (
+                                "index_block_size required for INDEX KV resharding"
+                            )
                             cp = target_heads // buf.shape[1]
                             real_len = buf.shape[2]
                             head_dim = buf.shape[-1]
