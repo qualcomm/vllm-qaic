@@ -10,15 +10,22 @@ Upstream resolves ``EngineArgs.enable_prefix_caching=None`` to
 ``EngineArgs.create_engine_config``. A parser default only reaches the CLI
 entry points that call ``QaicPlatform.pre_register_and_update(parser)``, so
 ``LLM(...)`` and direct ``EngineArgs(...)`` would still enable it.
+
+Also hand ``EngineArgs.additional_config`` to the platform before
+``ModelConfig`` resolves ``dtype="auto"`` from
+``current_platform.supported_dtypes``, which depends on the AIC hardware
+version of the target device (``device_group`` in AoT mode).
 """
 
 from vllm.engine.arg_utils import EngineArgs
 from vllm_qaic.logger import init_logger
+from vllm_qaic.platform import QaicPlatform
 
 logger = init_logger(__name__)
 
 _DEFAULTS_METHOD = "_set_default_chunked_prefill_and_prefix_caching_args"
 _PATCHED_ATTR = "_qaic_prefix_caching_default_patch_applied"
+_MODEL_CONFIG_PATCHED_ATTR = "_qaic_create_model_config_patch_applied"
 
 
 def _patch_prefix_caching_default() -> None:
@@ -53,4 +60,21 @@ def _patch_prefix_caching_default() -> None:
     setattr(EngineArgs, _PATCHED_ATTR, True)
 
 
+def _patch_create_model_config() -> None:
+    if getattr(EngineArgs, _MODEL_CONFIG_PATCHED_ATTR, False):
+        return
+
+    original = EngineArgs.create_model_config
+
+    def _qaic_create_model_config(self):
+        # The platform otherwise only sees additional_config later, in
+        # check_and_update_config, after the dtype is already fixed.
+        QaicPlatform.set_engine_additional_config(self.additional_config)
+        return original(self)
+
+    EngineArgs.create_model_config = _qaic_create_model_config
+    setattr(EngineArgs, _MODEL_CONFIG_PATCHED_ATTR, True)
+
+
 _patch_prefix_caching_default()
+_patch_create_model_config()
