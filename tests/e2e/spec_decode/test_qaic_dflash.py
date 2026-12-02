@@ -8,12 +8,32 @@ import random
 import pytest
 from vllm import SamplingParams
 
+# The AOT rejection sampler runs on Numba (vllm_qaic.v1.sample.
+# rejection_sampler_numba), so DFlash needs no Triton backend.  DFlash requires
+# AOT: eager (PyT) mode supports only ngram/suffix speculative decoding.
+pytestmark = [
+    pytest.mark.qaic_aot_mode("DFlash speculative decoding requires AOT mode on QAIC"),
+]
+
 _DFLASH_BLOCK_SIZE = 16
 _DFLASH_SEQ_LEN = 128
 
 # Short max_tokens keeps these correctness checks fast; DFlash's own
 # acceptance-rate/throughput behavior is covered by examples/benchmarks, not here.
 _SAMPLING_PARAMS = SamplingParams(temperature=0.0, max_tokens=16)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _spawn_engine_core():
+    """This module builds several LLMs on the same QIDs in sequence. The
+    frontend's platform hardware-version query keeps a QAIC handle to QID 0
+    open; a forked EngineCore inherits it, and the NSPs it claims stay reserved
+    until the frontend exits, so a later LLM fails with "Insufficient
+    resources: nsp". A spawned EngineCore owns its own handle and releases the
+    NSPs on exit. Module scope so it precedes the class-scoped `qaic_model`."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+        yield
 
 
 @pytest.mark.qaic_test_config(

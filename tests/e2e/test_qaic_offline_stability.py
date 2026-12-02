@@ -21,10 +21,18 @@ import pytest
 
 
 @pytest.mark.qaic_test_config(
-    model_name="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-    ctx_len=256,
-    dtype="mxfp6",
-    kv_dtype="mxint8",
+    {
+        "aot": dict(
+            model_name="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+            ctx_len=256,
+            dtype="mxfp6",
+            kv_dtype="mxint8",
+        ),
+        "eager": dict(
+            model_name="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+            ctx_len=256,
+        ),
+    }
 )
 def test_offline_stability(
     vllm_runner,
@@ -45,14 +53,16 @@ def test_offline_stability(
         model_name,
         max_num_seqs=decode_bsz,
         max_model_len=ctx_len,
-        long_prefill_token_threshold=seq_len,
         quantization=dtype,
         kv_cache_dtype=kv_dtype,
         enable_prefix_caching=False,
         async_scheduling=False,
         additional_config={
             "device_group": device_group,
-            "override_qaic_config": override_qaic_config,
+            "override_qaic_config": {
+                **(override_qaic_config or {}),
+                "prefill_seq_len": seq_len,
+            },
         },
     )
 

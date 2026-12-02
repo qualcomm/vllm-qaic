@@ -29,16 +29,16 @@
 # Build commands
 # --------------
 #   # Standalone base (push to registry for reuse):
-#   docker build --target aot-base -t vllm-qaic-aot-base:1.23 .
+#   docker build --target aot-base -t vllm-qaic-aot-base:1.24 .
 #
 #   # Release (default pins):
-#   docker build --target release -t vllm-qaic-aot:1.23 .
+#   docker build --target release -t vllm-qaic-aot:1.24 .
 #
 #   # Release (override version):
 #   docker build --target release \
-#     --build-arg VLLM_QAIC_GIT_REF=v1.23 \
-#     --build-arg QEFF_BRANCH=release/v1.23.0 \
-#     -t vllm-qaic-aot:1.23 .
+#     --build-arg VLLM_QAIC_GIT_REF=v1.24 \
+#     --build-arg QEFF_BRANCH=main \
+#     -t vllm-qaic-aot:1.24 .
 #
 #   # CI (current checkout):
 #   docker build --target ci -t vllm-qaic-aot:ci .
@@ -63,18 +63,18 @@
 #
 #   # Wheel with an overridden filename:
 #   docker buildx build --target wheel -t vllm-qaic-aot-wheel \
-#     --build-arg WHEEL_NAME=vllm_qaic-1.23.0+aot-py3-none-any.whl \
+#     --build-arg WHEEL_NAME=vllm_qaic-1.24.0+aot-py3-none-any.whl \
 #     --output type=local,dest=./dist/aot .
 #
 #   # Any target — also build vllm's experimental Rust OpenAI frontend
 #   # (vllm-rs). See docs/installation.md for known caveats.
 #   docker build --target release --build-arg VLLM_BUILD_RUST=1 \
-#     -t vllm-qaic-aot:1.23-rust .
+#     -t vllm-qaic-aot:1.24-rust .
 #
 #   # Rust toolchain from a mirror / internal registry instead of Docker Hub:
 #   docker build --target release --build-arg VLLM_BUILD_RUST=1 \
 #     --build-arg RUST_IMAGE=my.registry.internal:5000/mirror/rust:1.90-slim \
-#     -t vllm-qaic-aot:1.23-rust .
+#     -t vllm-qaic-aot:1.24-rust .
 #
 # The BASE_IMAGE must have the QAIC Platform and Apps SDKs installed
 # (i.e. /opt/qti-aic/ present) so that vllm-qaic can load at runtime.
@@ -109,11 +109,11 @@ ARG RUST_IMAGE="docker.io/library/rust:${RUST_VERSION}-slim"
 # All vars use ${VAR:-default} in utility.sh so passing --build-arg takes
 # precedence without changing the script.
 # ---------------------------------------------------------------------------
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
-ARG QEFF_BRANCH="release/v1.23.0"
-ARG TORCH_VERSION_AOT="2.7.0+cpu"
-ARG TORCHVISION_VERSION_AOT="0.22.0+cpu"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
+ARG QEFF_BRANCH="main"
+ARG TORCH_VERSION_AOT="2.13.0+cpu"
+ARG TORCHVISION_VERSION_AOT="0.28.0+cpu"
 ARG VLLM_TARGET_DEVICE_AOT="empty"
 
 # ---------------------------------------------------------------------------
@@ -140,7 +140,7 @@ ARG VLLM_BRANCH=""
 # ---------------------------------------------------------------------------
 # Release-specific
 # ---------------------------------------------------------------------------
-ARG VLLM_QAIC_GIT_REF="v0.23.0"
+ARG VLLM_QAIC_GIT_REF="main"
 
 # ---------------------------------------------------------------------------
 # CI-specific (both empty → use build-context COPY)
@@ -212,7 +212,6 @@ COPY --from=uv /uv /usr/local/bin/uv
 #                              dangling symlink.
 #   UV_NO_PROGRESS=1         : suppress progress bars for clean build logs.
 #   UV_HTTP_TIMEOUT=500      : tolerate slow PyPI mirrors / large wheels.
-#   UV_INDEX_STRATEGY        : relax transitive resolution; torch is pinned separately.
 #   UV_CACHE_DIR             : matches the --mount=type=cache targets below.
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
@@ -220,7 +219,6 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_NO_PROGRESS=1 \
     UV_HTTP_TIMEOUT=500 \
-    UV_INDEX_STRATEGY=unsafe-best-match \
     UV_CACHE_DIR=/var/cache/uv
 
 # Rust toolchain from the COPY above. Not leaked into release/ci/dev/wheel —
@@ -239,11 +237,11 @@ SHELL ["/bin/bash", "-c"]
 # when declared after an ENV instruction in Docker BuildKit.
 ARG VENV="/opt/venv-aot"
 ARG PYTHON_VERSION="3.12"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
-ARG QEFF_BRANCH="release/v1.23.0"
-ARG TORCH_VERSION_AOT="2.7.0+cpu"
-ARG TORCHVISION_VERSION_AOT="0.22.0+cpu"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
+ARG QEFF_BRANCH="main"
+ARG TORCH_VERSION_AOT="2.13.0+cpu"
+ARG TORCHVISION_VERSION_AOT="0.28.0+cpu"
 ARG VLLM_TARGET_DEVICE_AOT="empty"
 # triton-cpu: parity tests only; enable with --build-arg TRITON_CPU=1
 ARG TRITON_CPU="0"
@@ -257,7 +255,7 @@ ARG VLLM_BRANCH=""
 # Layer 1 — infra: system packages + uv-managed python + build tools (merged)
 # Invalidated only when the package list, VENV/PYTHON_VERSION ARGs, or tool
 # pins change. uv-managed CPython (not apt) so PYTHON_VERSION can be any of
-# 3.10/3.11/3.12 regardless of what the base image's apt repos carry.
+# 3.11/3.12/3.13 regardless of what the base image's apt repos carry.
 # NOTE: the uv-installed Python must NOT sit under a cache mount — uv venv
 # symlinks into it, and a cache mount's contents vanish when the RUN ends,
 # leaving a dangling symlink in the venv for every later layer.
@@ -271,7 +269,7 @@ RUN --mount=type=cache,sharing=locked,target=/var/cache/apt \
         git && \
     uv python install ${PYTHON_VERSION} && \
     uv venv ${VENV} --python ${PYTHON_VERSION} --seed && \
-    PATH="${VENV}/bin:${PATH}" uv pip install -r /src/vllm-qaic/requirements/build.txt
+    PATH="${VENV}/bin:${PATH}" VIRTUAL_ENV="${VENV}" uv pip install -r /src/vllm-qaic/requirements/build.txt
 
 ENV PATH="${VENV}/bin:${PATH}" \
     VIRTUAL_ENV="${VENV}"
@@ -388,8 +386,8 @@ ENV VLLM_PLUGINS="qaic"
 FROM aot-base AS release-builder
 
 ARG VENV="/opt/venv-aot"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG VLLM_QAIC_GIT_REF="main"
 
 # Clone the pinned git ref, overlay our fixed setup.py (which supports
@@ -412,6 +410,7 @@ COPY --from=release-builder ${VENV} ${VENV}
 COPY --from=release-builder /opt/uv-python /opt/uv-python
 
 ENV PATH="${VENV}/bin:${PATH}" \
+    VIRTUAL_ENV="${VENV}" \
     VLLM_PLUGINS="qaic"
 
 # ===========================================================================
@@ -421,8 +420,8 @@ ENV PATH="${VENV}/bin:${PATH}" \
 FROM aot-base AS ci-builder
 
 ARG VENV="/opt/venv-aot"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG VLLM_QAIC_PR=""
 ARG VLLM_QAIC_BRANCH=""
 
@@ -457,6 +456,7 @@ COPY --from=ci-builder ${VENV} ${VENV}
 COPY --from=ci-builder /opt/uv-python /opt/uv-python
 
 ENV PATH="${VENV}/bin:${PATH}" \
+    VIRTUAL_ENV="${VENV}" \
     VLLM_PLUGINS="qaic"
 
 # ===========================================================================
@@ -471,9 +471,9 @@ ENV PATH="${VENV}/bin:${PATH}" \
 FROM aot-base AS dev-builder
 
 ARG VENV="/opt/venv-aot"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
-ARG QEFF_BRANCH="release/v1.23.0"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
+ARG QEFF_BRANCH="main"
 ARG QEFF_PR=""
 ARG VLLM_TARGET_DEVICE_AOT="empty"
 ARG VLLM_PR=""
@@ -544,6 +544,7 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENV PATH="${VENV}/bin:${PATH}" \
+    VIRTUAL_ENV="${VENV}" \
     VLLM_PLUGINS="qaic" \
     VENV="${VENV}"
 
@@ -560,13 +561,13 @@ CMD ["bash"]
 #
 #   # Custom wheel filename:
 #   docker buildx build --target wheel -f docker/Dockerfile.aot \
-#     --build-arg WHEEL_NAME=vllm_qaic-1.23.0+aot-py3-none-any.whl \
+#     --build-arg WHEEL_NAME=vllm_qaic-1.24.0+aot-py3-none-any.whl \
 #     --output type=local,dest=./dist/aot .
 # ===========================================================================
 FROM aot-base AS wheel-builder
 
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG WHEEL_NAME=""
 
 # WHEEL_NAME rename: the wheel's own name comes from setup.py's package name

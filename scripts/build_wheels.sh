@@ -14,11 +14,16 @@
 # (default: <repo_root>/dist), same layout as before.
 #
 # Usage:
-#   ./scripts/build_wheels.sh [aot|pyt|both] [--pyver 3.10|3.11|3.12]
+#   ./scripts/build_wheels.sh [aot|pyt|both] [--pyver 3.11|3.12|3.13]
 #                              [--outdir <dir>] [--device-arch v68|v81]
 #                              [--base-image <image:tag>]
 #                              [--rust-image <image:tag>]
 #                              [--wheel-name <name.whl>] [--dry-run]
+#
+# Environment:
+#   BUILD_NOFILE_LIMIT   Open-file limit for every BuildKit RUN step, passed
+#                        as `docker buildx build --ulimit nofile=<n>:<n>`.
+#                        Default 1048576. Set to 0 to use BuildKit's default.
 
 set -euo pipefail
 
@@ -27,14 +32,14 @@ DEFAULT_DEVICE_ARCH="v68"
 
 usage() {
   cat << EOM
-Usage: build_wheels.sh [aot|pyt|both] [--pyver 3.10|3.11|3.12]
+Usage: build_wheels.sh [aot|pyt|both] [--pyver 3.11|3.12|3.13]
                         [--outdir <dir>] [--device-arch v68|v81]
                         [--base-image <image:tag>]
                         [--rust-image <image:tag>]
                         [--wheel-name <name.whl>] [--dry-run]
 
 aot|pyt|both   Wheel(s) to build (default: both).
---pyver        Python version to build with: 3.10, 3.11, or 3.12
+--pyver        Python version to build with: 3.11, 3.12, or 3.13
                (default: ${DEFAULT_PYTHON_VERSION}).
 --outdir       Wheel output directory (default: <repo_root>/dist).
 --device-arch  QAIC device arch for PYT kernel builds: v68 (AI100) or v81 (AI200).
@@ -59,6 +64,14 @@ aot|pyt|both   Wheel(s) to build (default: both).
                apply to two wheels). Default: uv build's own name,
                vllm_qaic-<version>-<py>-<abi>-<platform>.whl.
 --dry-run      Print the docker buildx commands without running them.
+
+Environment:
+BUILD_NOFILE_LIMIT  Open-file limit for every BuildKit RUN step (default:
+                    1048576; set to 0 to use BuildKit's default). BuildKit's
+                    default soft limit is 1024, and on many-core hosts
+                    `uv venv --seed` fails with "No file descriptors
+                    available (os error 24)" while bytecode-compiling the
+                    Python standard library.
 EOM
 }
 
@@ -75,6 +88,7 @@ BASE_IMAGE=""
 RUST_IMAGE=""
 WHEEL_NAME=""
 DRY_RUN="OFF"
+BUILD_NOFILE_LIMIT="${BUILD_NOFILE_LIMIT:-1048576}"
 
 if [[ $# -gt 0 && "$1" != --* ]]; then
     BUILD_TARGET="$1"
@@ -100,8 +114,8 @@ if [[ "${BUILD_TARGET}" != "aot" && "${BUILD_TARGET}" != "pyt" && "${BUILD_TARGE
     exit 1
 fi
 
-if [[ "${PYTHON_VERSION}" != "3.10" && "${PYTHON_VERSION}" != "3.11" && "${PYTHON_VERSION}" != "3.12" ]]; then
-    echo "ERROR: --pyver must be 3.10, 3.11, or 3.12" >&2
+if [[ "${PYTHON_VERSION}" != "3.11" && "${PYTHON_VERSION}" != "3.12" && "${PYTHON_VERSION}" != "3.13" ]]; then
+    echo "ERROR: --pyver must be 3.11, 3.12, or 3.13" >&2
     exit 1
 fi
 
@@ -154,6 +168,11 @@ if [[ -n "${WHEEL_NAME}" ]]; then
     fi
 fi
 
+if [[ ! "${BUILD_NOFILE_LIMIT}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "ERROR: BUILD_NOFILE_LIMIT must be a non-negative integer (got '${BUILD_NOFILE_LIMIT}')" >&2
+    exit 1
+fi
+
 PYVER_TAG="py${PYTHON_VERSION//./}"
 
 run_echo() {
@@ -174,6 +193,11 @@ echo "BASE_IMAGE     : ${BASE_IMAGE:-<Dockerfile default>}"
 echo "RUST_IMAGE     : ${RUST_IMAGE:-<Dockerfile default>}"
 echo "WHEEL_NAME     : ${WHEEL_NAME:-<uv build default>}"
 echo "OUT_DIR        : ${OUT_DIR}"
+if [ "${BUILD_NOFILE_LIMIT}" == "0" ]; then
+    echo "NOFILE_LIMIT   : <BuildKit default>"
+else
+    echo "NOFILE_LIMIT   : ${BUILD_NOFILE_LIMIT}"
+fi
 echo "================================================================"
 
 BASE_IMAGE_ARGS=()
@@ -194,6 +218,13 @@ if [ -n "${WHEEL_NAME}" ]; then
     WHEEL_NAME_ARGS=(--build-arg "WHEEL_NAME=${WHEEL_NAME}")
 fi
 
+# BuildKit's default nofile limit (1024) is too low for `uv venv --seed` on
+# many-core hosts (os error 24).
+ULIMIT_ARGS=()
+if [ "${BUILD_NOFILE_LIMIT}" != "0" ]; then
+    ULIMIT_ARGS=(--ulimit "nofile=${BUILD_NOFILE_LIMIT}:${BUILD_NOFILE_LIMIT}")
+fi
+
 build_aot_wheel() {
     echo ""
     echo "=== Building AOT wheel (pure Python, py3-none-any — pyver-independent) ==="
@@ -203,6 +234,7 @@ build_aot_wheel() {
         "${BASE_IMAGE_ARGS[@]}" \
         "${RUST_IMAGE_ARGS[@]}" \
         "${WHEEL_NAME_ARGS[@]}" \
+        "${ULIMIT_ARGS[@]}" \
         --output "type=local,dest=${OUT_DIR}/aot" \
         "${REPO_ROOT}"
 }
@@ -216,6 +248,7 @@ build_pyt_wheel() {
         "${BASE_IMAGE_ARGS[@]}" \
         "${RUST_IMAGE_ARGS[@]}" \
         "${WHEEL_NAME_ARGS[@]}" \
+        "${ULIMIT_ARGS[@]}" \
         --output "type=local,dest=${OUT_DIR}/pyt/${PYVER_TAG}" \
         "${REPO_ROOT}"
 }
@@ -236,8 +269,11 @@ RUN_STATUS=0
 report_wheel() {
     local label="$1"
     local pattern="$2"
-    local whl
-    whl=$(ls ${pattern} 2>/dev/null | head -1)
+    local -a matches
+    # shellcheck disable=SC2206  # intentional glob expansion of pattern
+    matches=( ${pattern} )
+    local whl=""
+    [ -e "${matches[0]}" ] && whl="${matches[0]}"
     if [ -n "${whl}" ]; then
         echo "  ${label}: FOUND (${whl})"
     else

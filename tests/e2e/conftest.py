@@ -148,11 +148,25 @@ def _parse_device_id_pool(value: str) -> list[int]:
 
 
 def pytest_addoption(parser):
+    # These options are consumed by the disaggregated-serving fixtures. Keep
+    # them on this initial E2E conftest so collection via tests/e2e registers
+    # them before pytest parses command-line arguments.
+    parser.addoption("--client-request-timeout", type=int, default=60)
+    parser.addoption("--disaggregated-startup-timeout", type=int, default=1200)
+    parser.addoption(
+        "--model-name",
+        action="store",
+        dest="model_name",
+        default=None,
+        help="Model name",
+    )
     parser.addoption("--seq-len", type=int, default=None)
     parser.addoption("--ctx-len", type=int, default=None)
     parser.addoption("--decode-bsz", type=int, default=4)
     parser.addoption("--dtype", type=str, default=None)
     parser.addoption("--kv-dtype", type=str, default="auto")
+    parser.addoption("--quantization", type=str, default=None, dest="quantization")
+    parser.addoption("--max-end-tokens", type=int, default=None, dest="max_end_tokens")
     parser.addoption("--dataset", type=str, default=None)
     parser.addoption(
         "--device-id",
@@ -173,6 +187,20 @@ def pytest_addoption(parser):
     )
     parser.addoption("--host", type=str, default="127.0.0.1")
     parser.addoption("--port", type=int, default=None)
+    parser.addoption(
+        "--device-group",
+        type=int,
+        default=None,
+        dest="device_group_size",
+        help="Number of devices per device group",
+    )
+    parser.addoption(
+        "--prefix-cache",
+        type=lambda v: v.lower() != "false",
+        default=None,
+        dest="enable_prefix_caching",
+        help="Enable prefix caching (True/False)",
+    )
     parser.addoption(
         "--override-qaic-config",
         type=_parse_override_config,
@@ -198,6 +226,18 @@ def _closest_marker_for_node(request, node, name):
     return None
 
 
+def _marker_kwargs(marker):
+    """Normalize a `qaic_test_config` marker to a flat kwargs dict for the
+    active mode. A single positional dict (`{"aot": {...}, "eager": {...}}`)
+    selects per-mode overrides; plain kwargs apply to both modes."""
+    if marker is None:
+        return {}
+    if marker.args:
+        mode = "aot" if current_platform.is_aot_inference() else "eager"
+        return marker.args[0][mode]
+    return marker.kwargs
+
+
 def _resolve_qaic_test_config_value(request, pytestconfig, key, default=None):
     """Resolve a QAIC run-config value: closest `qaic_test_config` marker kwarg
     first (falling back to the first test in the class/module if resolving
@@ -205,8 +245,9 @@ def _resolve_qaic_test_config_value(request, pytestconfig, key, default=None):
     `default`. Plain function (not a fixture) so it has no fixed scope and is
     callable against function-, class-, and module-scoped `request` objects."""
     marker = _closest_marker_for_node(request, request.node, "qaic_test_config")
-    if marker is not None and key in marker.kwargs:
-        return marker.kwargs[key]
+    kwargs = _marker_kwargs(marker)
+    if key in kwargs:
+        return kwargs[key]
     cli_value = pytestconfig.getoption(key, default=None)
     if cli_value is not None:
         return cli_value
@@ -282,6 +323,11 @@ def dtype(request, pytestconfig):
 
 
 @pytest.fixture(scope="function")
+def quantization(request, pytestconfig):
+    return _resolve_qaic_test_config_value(request, pytestconfig, "quantization")
+
+
+@pytest.fixture(scope="function")
 def kv_dtype(request, pytestconfig):
     return _resolve_qaic_test_config_value(
         request, pytestconfig, "kv_dtype", default="auto"
@@ -303,6 +349,14 @@ def num_prompt(request, pytestconfig):
 @pytest.fixture(scope="session")
 def override_qaic_config(pytestconfig):
     return pytestconfig.getoption("override_qaic_config")
+
+
+def _with_prefill_seq_len(override_qaic_config: dict | None, seq_len: int) -> dict:
+    """Return a copy of `override_qaic_config` with `prefill_seq_len` defaulted
+    to `seq_len`; the QAIC prefill chunk length is read only from there."""
+    config = dict(override_qaic_config or {})
+    config.setdefault("prefill_seq_len", seq_len)
+    return config
 
 
 def _is_port_free(host: str, port: int) -> bool:
@@ -380,17 +434,21 @@ def make_runner(
         async_scheduling: bool,
         dg: list,
         enable_chunked_prefill: bool = False,
-        block_size: int = 16,
+        enable_prefix_caching: bool = False,
+        block_size: int | None = None,
         lora_modules: list | None = None,
         max_num_seqs: int | None = None,
         override_qaic_config: dict | None = override_qaic_config,
         quantization: str | None = dtype,
         kv_cache_dtype: str = kv_dtype,
-        long_prefill_token_threshold: int | None = None,
         **kwargs,
     ):
+        qaic_cfg = (
+            dict(override_qaic_config) if override_qaic_config is not None else {}
+        )
+        qaic_cfg["prefill_seq_len"] = seq_len
         additional_config = {
-            "override_qaic_config": override_qaic_config,
+            "override_qaic_config": qaic_cfg,
             "device_group": dg,
         }
         if lora_modules is not None:
@@ -399,15 +457,10 @@ def make_runner(
             model_name,
             max_num_seqs=max_num_seqs if max_num_seqs is not None else decode_bsz,
             max_model_len=ctx_len,
-            long_prefill_token_threshold=(
-                seq_len
-                if long_prefill_token_threshold is None
-                else long_prefill_token_threshold
-            ),
             quantization=quantization,
             kv_cache_dtype=kv_cache_dtype,
             additional_config=additional_config,
-            enable_prefix_caching=False,
+            enable_prefix_caching=enable_prefix_caching,
             async_scheduling=async_scheduling,
             disable_log_stats=False,
             enable_chunked_prefill=enable_chunked_prefill,
@@ -482,6 +535,9 @@ def qaic_model(
     seq_len = _resolve_qaic_test_config_value(
         request, pytestconfig, "seq_len", default=128
     )
+    block_size = _resolve_qaic_test_config_value(
+        request, pytestconfig, "block_size", default=None
+    )
     ctx_len = _resolve_qaic_test_config_value(request, pytestconfig, "ctx_len")
     dtype = _resolve_qaic_test_config_value(request, pytestconfig, "dtype")
     kv_dtype = _resolve_qaic_test_config_value(
@@ -520,12 +576,19 @@ def qaic_model(
     device_group_size = _resolve_qaic_test_config_value(
         request, pytestconfig, "device_group_size", default=1
     )
+    enable_prefix_caching = _resolve_qaic_test_config_value(
+        request, pytestconfig, "enable_prefix_caching", default=False
+    )
 
     ids = _device_pool.acquire(device_pool_ids, num_device_groups * device_group_size)
     try:
+        qaic_cfg = (
+            dict(override_qaic_config) if override_qaic_config is not None else {}
+        )
+        qaic_cfg["prefill_seq_len"] = seq_len
         additional_config = {
             "device_group": ids,
-            "override_qaic_config": override_qaic_config,
+            "override_qaic_config": qaic_cfg,
         }
         if draft_override_qaic_config is not None:
             additional_config["draft_override_qaic_config"] = draft_override_qaic_config
@@ -538,10 +601,10 @@ def qaic_model(
             model_name,
             max_num_seqs=decode_bsz,
             max_model_len=ctx_len,
-            long_prefill_token_threshold=seq_len,
             quantization=dtype,
             kv_cache_dtype=kv_dtype,
-            enable_prefix_caching=False,
+            block_size=block_size,
+            enable_prefix_caching=enable_prefix_caching,
             async_scheduling=False,
             speculative_config=speculative_config,
             enable_lora=enable_lora,
@@ -577,14 +640,26 @@ def qaic_runner_factory(vllm_runner, device_pool_ids):
         num_device_groups=1,
         device_group_size=1,
         disable_log_stats=True,
+        dtype=None,
+        enforce_eager=None,
+        **llm_kwargs,
     ):
+        # Model dtype / enforce_eager are only forwarded when set, so callers
+        # that omit them keep VllmRunner's defaults. `quantization` (not
+        # `dtype`) carries the AOT weight format, as in `qaic_model`.
+        if dtype is not None:
+            llm_kwargs["dtype"] = dtype
+        if enforce_eager is not None:
+            llm_kwargs["enforce_eager"] = enforce_eager
         ids = _device_pool.acquire(
             device_pool_ids, num_device_groups * device_group_size
         )
         try:
             additional_config = {
                 "device_group": ids,
-                "override_qaic_config": override_qaic_config or {},
+                "override_qaic_config": _with_prefill_seq_len(
+                    override_qaic_config, seq_len
+                ),
             }
             if draft_override_qaic_config is not None:
                 additional_config["draft_override_qaic_config"] = (
@@ -594,7 +669,6 @@ def qaic_runner_factory(vllm_runner, device_pool_ids):
                 model_name,
                 max_num_seqs=decode_bsz,
                 max_model_len=ctx_len,
-                long_prefill_token_threshold=seq_len,
                 quantization=quantization,
                 kv_cache_dtype=kv_dtype,
                 enable_prefix_caching=False,
@@ -602,6 +676,7 @@ def qaic_runner_factory(vllm_runner, device_pool_ids):
                 disable_log_stats=disable_log_stats,
                 speculative_config=speculative_config,
                 additional_config=additional_config,
+                **llm_kwargs,
             )
             with runner as model:
                 yield model
@@ -624,12 +699,33 @@ def pytest_collection_modifyitems(session, config, items):
         if device_pool_size is not None
         else len(config.getoption("device_id"))
     )
+    cli_prefix_cache = config.getoption("enable_prefix_caching", default=None)
     for item in items:
-        marker = item.get_closest_marker("qaic_test_config")
-        kwargs = marker.kwargs if marker is not None else {}
-        num_device_groups = kwargs.get("num_device_groups", 1)
-        device_group_size = kwargs.get("device_group_size", 1)
-        required = num_device_groups * device_group_size
+        kwargs = _marker_kwargs(item.get_closest_marker("qaic_test_config"))
+        if (
+            cli_prefix_cache is not None
+            and "enable_prefix_caching" in kwargs
+            and kwargs["enable_prefix_caching"] != cli_prefix_cache
+        ):
+            item.add_marker(
+                pytest.mark.skip(
+                    reason=(
+                        f"--prefix-cache={cli_prefix_cache} set; skipping "
+                        f"enable_prefix_caching={kwargs['enable_prefix_caching']} test"
+                    )
+                )
+            )
+        roles = ("encode", "prefill", "decode")
+        if any(f"num_{role}_workers" in kwargs for role in roles):
+            required = sum(
+                kwargs.get(f"num_{role}_workers", 0)
+                * kwargs.get(f"{role}_device_group_size", 1)
+                for role in roles
+            )
+        else:
+            num_device_groups = kwargs.get("num_device_groups", 1)
+            device_group_size = kwargs.get("device_group_size", 1)
+            required = num_device_groups * device_group_size
         if required > pool_size:
             item.add_marker(
                 pytest.mark.skip(
@@ -640,11 +736,12 @@ def pytest_collection_modifyitems(session, config, items):
                 )
             )
 
-        if (
-            item.get_closest_marker("qaic_aot_mode") is not None
-            and not current_platform.is_aot_inference()
-        ):
-            item.add_marker(pytest.mark.skip(reason="AOT mode is not installed"))
+        aot_marker = item.get_closest_marker("qaic_aot_mode")
+        if aot_marker is not None and not current_platform.is_aot_inference():
+            reason = (
+                aot_marker.args[0] if aot_marker.args else "AOT mode is not installed"
+            )
+            item.add_marker(pytest.mark.skip(reason=reason))
 
         if (
             item.get_closest_marker("qaic_disagg_installed") is not None
@@ -652,6 +749,14 @@ def pytest_collection_modifyitems(session, config, items):
         ):
             item.add_marker(
                 pytest.mark.skip(reason="qaic_disagg package is not installed")
+            )
+
+        if (
+            item.get_closest_marker("arctic_inference_installed") is not None
+            and importlib.util.find_spec("arctic_inference") is None
+        ):
+            item.add_marker(
+                pytest.mark.skip(reason="arctic-inference package is not installed")
             )
 
 
@@ -684,7 +789,7 @@ class ServerRunner:
         seq_len: int,
         ctx_len: int,
         decode_bsz: int,
-        dtype: str,
+        dtype: str | None,
         kv_dtype: str,
         additional_config: dict,
         timeout: float = 900,
@@ -695,6 +800,12 @@ class ServerRunner:
         trust_remote_code: bool = False,
     ):
         self.base_url = f"http://{host}:{port}"
+        additional_config = {
+            **additional_config,
+            "override_qaic_config": _with_prefill_seq_len(
+                additional_config.get("override_qaic_config"), seq_len
+            ),
+        }
 
         cmd = [*self._BACKEND_LAUNCHERS[backend], model_name] + [
             "--host",
@@ -705,8 +816,10 @@ class ServerRunner:
             str(ctx_len),
             "--max-num-seqs",
             str(decode_bsz),
-            "--quantization",
-            dtype,
+        ]
+        if dtype is not None:
+            cmd += ["--quantization", dtype]
+        cmd += [
             "--kv-cache-dtype",
             kv_dtype,
             "--no-enable-prefix-caching",
@@ -716,8 +829,6 @@ class ServerRunner:
         ]
         if max_num_batched_tokens is not None:
             cmd += ["--max-num-batched-tokens", str(max_num_batched_tokens)]
-        else:
-            cmd += ["--long-prefill-token-threshold", str(seq_len)]
         if enable_lora:
             cmd.append("--enable-lora")
         if max_loras is not None:

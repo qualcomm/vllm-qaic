@@ -34,16 +34,36 @@ This guide covers installing `vllm-qaic` in both **AOT** (Ahead-of-Time compiled
 |---|---|
 | Hardware | Qualcomm Cloud AI 100 / Cloud AI 080 |
 | OS | Linux (Ubuntu 22.04+) |
-| Python | 3.12 |
-| QAIC Platform SDK | >= 1.22.0 |
-| QAIC Apps SDK | >= 1.22.0 (PYT mode requires `--install-torch-qaic` flag) |
+| Python | PYT mode: 3.11 / 3.12 / 3.13 &nbsp;·&nbsp; AOT mode: 3.11 / 3.12 only — **not 3.13** |
+| QAIC Platform SDK | >= 1.23.0 |
+| QAIC Apps SDK | >= 1.23.0 (PYT mode requires `--install-torch-qaic` flag) |
+
+> [!WARNING]
+> **AOT mode does not work on Python 3.13.** AOT depends on `QEfficient`, whose own
+> `pyproject.toml` declares `requires-python = ">=3.10,<3.13"` and hard-pins
+> `sentencepiece==0.2.0`. `sentencepiece` publishes cp313 wheels only from 0.2.1
+> onward, so under Python 3.13 that pin forces a source build of 0.2.0, which fails:
+>
+> ```text
+> Building sentencepiece==0.2.0
+> /bin/sh: 1: pkg-config: not found
+> CMake Error at CMakeLists.txt:15 (cmake_minimum_required):
+>   Compatibility with CMake < 3.5 has been removed from CMake.
+> hint: `sentencepiece` (v0.2.0) was included because `qefficient` (v1.23.0.dev0)
+>       depends on `sentencepiece`
+> ```
+>
+> **Workaround:** use Python 3.11 or 3.12 for AOT environments. This will be
+> resolved upstream when QEfficient supports 3.13 and relaxes the
+> `sentencepiece==0.2.0` pin.
 
 Install the QAIC SDK before proceeding:
 
 - [SDK installation guide](https://quic.github.io/cloud-ai-sdk-pages/latest/Getting-Started/Installation/index.html)
 - For **PYT mode**: run the Apps SDK installer with `--install-torch-qaic` to build `torch_qaic` wheels into `/opt/qti-aic/integrations/torch_qaic/py312/`
 
-Activate a Python 3.12 environment before running any install step:
+Activate a Python 3.11, 3.12, or 3.13 environment before running any install step
+(3.11 or 3.12 for AOT):
 
 ```bash
 # conda
@@ -66,7 +86,7 @@ source .venv/bin/activate
 | | AOT (Ahead-of-Time) | PYT (Eager / PyTorch) |
 |---|---|---|
 | Inference engine | QEfficient + QAIC compiler | torch_qaic |
-| torch version | `2.7.0+cpu` | `2.11.0+cpu` |
+| torch version | `2.13.0+cpu` | `2.13.0+cpu` |
 | `torch_qaic` required | No (must **not** be present) | Yes |
 | vllm-qaic wheel tag | `*aot*` | `*pyt*` |
 
@@ -83,6 +103,11 @@ The script handles all dependency ordering, version pinning, and `uv`/`pip` dete
 > triton-cpu state, rust frontend state). Review it and override any variable before re-running.
 
 ### AOT mode — `install.sh`
+
+> [!WARNING]
+> Requires Python 3.11 or 3.12. **Python 3.13 is not supported for AOT** — Step 1
+> (QEfficient) fails on a `sentencepiece==0.2.0` source build. See
+> [Prerequisites](#prerequisites) for details and the full matrix.
 
 ```bash
 # From the vllm-qaic repo root, with your env activated:
@@ -164,14 +189,15 @@ pip install "setuptools>=77.0.3,<80.0.0" setuptools-scm wheel "cmake>=3.26"
 # [Optional] Remove torch_qaic if present — it must not coexist with AOT mode
 pip uninstall -y torch-qaic
 
-# 1. QEfficient — brings torch==2.7.0+cpu as a dependency
+# 1. QEfficient — brings torch==2.13.0+cpu as a dependency
 pip install "qefficient @ git+https://github.com/quic/efficient-transformers.git@main"
 
 # 1 (cont.) Re-pin torch to exact AOT version
 #   (required for uv venvs: uv skips +local labels from remote indexes)
 python -m pip install \
     --index-url https://download.pytorch.org/whl/cpu \
-    "torch==2.7.0+cpu"
+    "torch==2.13.0+cpu" \
+    "torchvision==0.28.0+cpu"
 
 # [Optional] Pin transformers if QEfficient's version conflicts with your model
 # pip install "transformers==<version>"
@@ -183,7 +209,7 @@ pip install -r requirements/vllm_dependency_aot.txt
 #   (empty target: no C++ compilation, no torch in wheel METADATA)
 VLLM_TARGET_DEVICE=empty pip install \
     --no-build-isolation --no-deps \
-    "vllm @ git+https://github.com/vllm-project/vllm.git@v0.23.0"
+    "vllm @ git+https://github.com/vllm-project/vllm.git@v0.30.0"
 
 # 3. vllm-qaic from source
 TORCH_QAIC_INSTALLED=0 pip install --no-build-isolation ./vllm-qaic
@@ -199,12 +225,12 @@ pip install "setuptools>=77.0.3,<80.0.0" setuptools-scm wheel "cmake>=3.26"
 #    and will error if a CUDA torch is present when it imports.
 python -m pip install \
     --index-url https://download.pytorch.org/whl/cpu \
-    "torch==2.11.0+cpu" \
-    "torchvision==0.26.0+cpu" \
+    "torch==2.13.0+cpu" \
+    "torchvision==0.28.0+cpu" \
     "torchaudio==2.11.0+cpu"
 
 # 1b. torch_qaic AFTER torch is confirmed CPU-only
-#     Replace py312 with your Python version (py310, py311, py312)
+#     Replace py312 with your Python version (py311, py312, py313)
 pip install /opt/qti-aic/integrations/torch_qaic/py312/torch_qaic-*.whl
 
 # [Optional] Pin transformers if torch_qaic's version conflicts with your model
@@ -217,7 +243,7 @@ pip install -r requirements/vllm_dependency_pyt.txt
 #   (no C++ compilation, no torch in wheel METADATA — uv-safe)
 VLLM_TARGET_DEVICE=empty pip install \
     --no-build-isolation --no-deps \
-    "vllm @ git+https://github.com/vllm-project/vllm.git@v0.23.0"
+    "vllm @ git+https://github.com/vllm-project/vllm.git@v0.30.0"
 
 # 3. vllm-qaic from source
 pip install --no-build-isolation ./vllm-qaic
@@ -242,7 +268,13 @@ pip install --no-build-isolation ./vllm-qaic
 
 `ci` and `dev` additionally install `requirements/test.txt` (pytest, ruff, mypy, etc.) so tests can run directly inside the image; `release`/`wheel` don't, since they're meant to be lean runtime/distribution artifacts.
 
-`PYTHON_VERSION` (default `3.12`; also `3.10`/`3.11`) is threaded through every target via `aot-base`/`pyt-base`, provisioned with `uv python install` rather than apt so non-default versions work regardless of the base image's own Python.
+`PYTHON_VERSION` (default `3.12`; also `3.11`/`3.13`) is threaded through every target via `aot-base`/`pyt-base`, provisioned with `uv python install` rather than apt so non-default versions work regardless of the base image's own Python.
+
+> [!WARNING]
+> `PYTHON_VERSION=3.13` works for `Dockerfile.pyt` but **fails for `Dockerfile.aot`**
+> at the QEfficient layer (`sentencepiece==0.2.0` has no cp313 wheel). Build AOT images
+> and wheels with 3.11 or 3.12 — the AOT wheel is `py3-none-any`, so one build covers
+> every supported Python version anyway. See [Prerequisites](#prerequisites).
 
 ### Build args
 
@@ -255,21 +287,21 @@ All `ARG`s are global (declared before the first `FROM`) and re-declared inside 
 | `BASE_IMAGE` | `ghcr.io/quic/cloud_ai_inference_ubuntu24:1.21.6.0` | Must have the QAIC Platform and Apps SDKs installed (`/opt/qti-aic/` present) |
 | `VENV` | `/opt/venv-aot` | Path to the venv created inside the image |
 | `UV_VERSION` | `0.11.29` | Pinned `uv` binary version, pulled via `COPY --from` |
-| `PYTHON_VERSION` | `3.12` | Python version (`3.10`/`3.11`/`3.12`), provisioned via `uv python install` |
+| `PYTHON_VERSION` | `3.12` | Python version (`3.11`/`3.12`), provisioned via `uv python install`. **`3.13` is not supported for AOT** — see [Prerequisites](#prerequisites) |
 | `RUST_VERSION` | `1.90` | Pinned Rust toolchain image tag (`rust:<ver>-slim`); only used when `VLLM_BUILD_RUST=1` |
 | `RUST_IMAGE` | `docker.io/library/rust:${RUST_VERSION}-slim` | Full image ref for the Rust toolchain. Override to pull from a mirror or internal registry; supplies its own tag, so it takes precedence over `RUST_VERSION` |
-| `VLLM_VERSION` | `0.23.0` | vLLM release tag to install |
+| `VLLM_VERSION` | `0.30.0` | vLLM release tag to install |
 | `VLLM_PR` | *(empty)* | Any target: vLLM PR number to fetch (takes priority over `VLLM_BRANCH` and `VLLM_VERSION`) |
 | `VLLM_BRANCH` | *(empty)* | Any target: vLLM branch to clone instead of the pinned `VLLM_VERSION` tag |
-| `VLLM_QAIC_VERSION` | `1.23` | vllm-qaic SDK/version tag (wheel tag/version suffix) |
-| `QEFF_BRANCH` | `release/v1.23.0` | QEfficient branch/tag to install |
-| `TORCH_VERSION_AOT` | `2.7.0+cpu` | CPU torch version for AOT |
-| `TORCHVISION_VERSION_AOT` | `0.22.0+cpu` | torchvision version for AOT |
+| `VLLM_QAIC_VERSION` | `1.24` | vllm-qaic SDK/version tag (wheel tag/version suffix) |
+| `QEFF_BRANCH` | `main` | QEfficient branch/tag to install |
+| `TORCH_VERSION_AOT` | `2.13.0+cpu` | CPU torch version for AOT |
+| `TORCHVISION_VERSION_AOT` | `0.28.0+cpu` | torchvision version for AOT |
 | `TRITON_CPU` | `0` | Set to `1` to build the optional triton-cpu backend (Numba/Triton rejection-sampler parity tests only; not needed for AOT SpD) |
 | `TRITON_CPU_COMMIT` | `e60f448f8f197073b75d6d3e77347414a5db3ee7` | Pinned triton-cpu commit hash |
 | `TRITON_CPU_COMPILE_MAX_JOBS` | `4` | Parallel build jobs for triton-cpu compilation |
 | `VLLM_BUILD_RUST` | `1` | Set to `1` to build vLLM's experimental Rust OpenAI frontend (`vllm-rs`) |
-| `VLLM_QAIC_GIT_REF` | `v0.23.0` | `release` target: vllm-qaic git tag/branch to clone |
+| `VLLM_QAIC_GIT_REF` | `main` | `release` target: vllm-qaic git tag/branch to clone |
 | `VLLM_QAIC_PR` | *(empty)* | `ci` target: PR number to fetch (takes priority over `VLLM_QAIC_BRANCH`) |
 | `VLLM_QAIC_BRANCH` | *(empty)* | `ci` target: branch to fetch |
 | `QEFF_PR` | *(empty)* | `dev` target: QEfficient PR to install editable (overrides `QEFF_BRANCH`) |
@@ -282,13 +314,13 @@ All `ARG`s are global (declared before the first `FROM`) and re-declared inside 
 | `BASE_IMAGE` | `ghcr.io/quic/cloud_ai_inference_ubuntu24:1.21.6.0` | Must have the QAIC Platform and Apps SDKs installed (`/opt/qti-aic/` present with `torch_qaic` wheels) |
 | `VENV` | `/opt/venv-pyt` | Path to the venv created inside the image |
 | `UV_VERSION` | `0.11.29` | Pinned `uv` binary version, pulled via `COPY --from` |
-| `PYTHON_VERSION` | `3.12` | Python version (`3.10`/`3.11`/`3.12`), provisioned via `uv python install` |
+| `PYTHON_VERSION` | `3.12` | Python version (`3.11`/`3.12`/`3.13`), provisioned via `uv python install` |
 | `RUST_VERSION` | `1.90` | Pinned Rust toolchain image tag (`rust:<ver>-slim`); only used when `VLLM_BUILD_RUST=1` |
 | `RUST_IMAGE` | `docker.io/library/rust:${RUST_VERSION}-slim` | Full image ref for the Rust toolchain. Override to pull from a mirror or internal registry; supplies its own tag, so it takes precedence over `RUST_VERSION` |
-| `VLLM_VERSION` | `0.23.0` | vLLM release tag to install |
+| `VLLM_VERSION` | `0.30.0` | vLLM release tag to install |
 | `VLLM_PR` | *(empty)* | Any target: vLLM PR number to fetch (takes priority over `VLLM_BRANCH` and `VLLM_VERSION`) |
 | `VLLM_BRANCH` | *(empty)* | Any target: vLLM branch to clone instead of the pinned `VLLM_VERSION` tag |
-| `VLLM_QAIC_VERSION` | `1.23` | vllm-qaic SDK/version tag (wheel tag/version suffix) |
+| `VLLM_QAIC_VERSION` | `1.24` | vllm-qaic SDK/version tag (wheel tag/version suffix) |
 | `TORCH_VERSION_PYT` | `2.13.0+cpu` | CPU torch version for PYT |
 | `TORCHVISION_VERSION_PYT` | `0.28.0+cpu` | torchvision version for PYT |
 | `TORCHAUDIO_VERSION_PYT` | `2.11.0+cpu` | torchaudio version for PYT |
@@ -296,7 +328,7 @@ All `ARG`s are global (declared before the first `FROM`) and re-declared inside 
 | `TORCH_QAIC_BASE_PATH` | `/opt/qti-aic/integrations/torch_qaic` | SDK path containing `torch_qaic` wheels inside `BASE_IMAGE` |
 | `QAIC_DEVICE_ARCH` | `v68` | `v68` = AI 100 series, `v81` = AI 200 series (includes BF16 kernels); controls which Hexagon kernel C++ sources compile |
 | `VLLM_BUILD_RUST` | `1` | Set to `1` to build vLLM's experimental Rust OpenAI frontend (`vllm-rs`) |
-| `VLLM_QAIC_GIT_REF` | `v0.23.0` | `release` target: vllm-qaic git tag/branch to clone |
+| `VLLM_QAIC_GIT_REF` | `main` | `release` target: vllm-qaic git tag/branch to clone |
 | `VLLM_QAIC_PR` | *(empty)* | `ci` target: PR number to fetch (takes priority over `VLLM_QAIC_BRANCH`) |
 | `VLLM_QAIC_BRANCH` | *(empty)* | `ci` target: branch to fetch |
 | `WHEEL_NAME` | *(empty)* | `wheel` target: rename the built wheel to this filename before exporting it (empty = `uv build`'s own name). See [Overriding the wheel filename](#overriding-the-wheel-filename) |
@@ -305,15 +337,15 @@ All `ARG`s are global (declared before the first `FROM`) and re-declared inside 
 
 ```bash
 # Release (default pins)
-docker build --target release -f docker/Dockerfile.aot -t vllm-qaic-aot:1.22 .
-docker build --target release -f docker/Dockerfile.pyt -t vllm-qaic-pyt:1.22 .
+docker build --target release -f docker/Dockerfile.aot -t vllm-qaic-aot:1.24 .
+docker build --target release -f docker/Dockerfile.pyt -t vllm-qaic-pyt:1.24 .
 
 # Release (override version / device arch)
 docker build --target release -f docker/Dockerfile.aot \
-  --build-arg VLLM_QAIC_GIT_REF=v1.23 --build-arg QEFF_BRANCH=release/v1.23.0 \
-  -t vllm-qaic-aot:1.23 .
+  --build-arg VLLM_QAIC_GIT_REF=v1.24 --build-arg QEFF_BRANCH=main \
+  -t vllm-qaic-aot:1.24.
 docker build --target release -f docker/Dockerfile.pyt \
-  --build-arg QAIC_DEVICE_ARCH=v81 -t vllm-qaic-pyt:1.22-v81 .
+  --build-arg QAIC_DEVICE_ARCH=v81 -t vllm-qaic-pyt:1.24-v81 .
 
 # CI (current checkout)
 docker build --target ci -f docker/Dockerfile.aot -t vllm-qaic-aot:ci .
@@ -394,13 +426,13 @@ The script forwards it as the `RUST_IMAGE` build-arg (same passthrough shape as 
 `--wheel-name` replaces the filename `uv build` would generate. The script forwards it to the Dockerfile's `wheel` stage as the `WHEEL_NAME` build-arg, and that stage renames the wheel before BuildKit exports it — so the file that lands in `--outdir` already carries the custom name:
 
 ```bash
-# AOT wheel as dist/aot/vllm_qaic-1.22.0+aot-py3-none-any.whl
+# AOT wheel as dist/aot/vllm_qaic-1.24.0+aot-py3-none-any.whl
 ./scripts/build_wheels.sh aot --outdir ./dist \
-    --wheel-name vllm_qaic-1.22.0+aot-py3-none-any.whl
+    --wheel-name vllm_qaic-1.24.0+aot-py3-none-any.whl
 
-# PYT wheel as dist/pyt/py312/vllm_qaic-1.22.0+pyt-cp312-cp312-linux_x86_64.whl
+# PYT wheel as dist/pyt/py312/vllm_qaic-1.24.0+pyt-cp312-cp312-linux_x86_64.whl
 ./scripts/build_wheels.sh pyt --outdir ./dist \
-    --wheel-name vllm_qaic-1.22.0+pyt-cp312-cp312-linux_x86_64.whl
+    --wheel-name vllm_qaic-1.24.0+pyt-cp312-cp312-linux_x86_64.whl
 ```
 
 Notes:
@@ -440,6 +472,28 @@ pip install /path/to/dist/aot/vllm_qaic-*aot*.whl
 pip install --no-deps /path/to/dist/pyt/py312/vllm_qaic-*pyt*.whl
 ```
 
+### Optional speculative-decoding dependencies
+
+The default `vllm-qaic` install does not install speculative-decoding-only
+packages. To opt in to them, install the `spd` extra. It currently includes
+`arctic-inference==0.1.1`, used by suffix speculative decoding; additional SPD
+dependencies can be added to this extra without making them mandatory for all
+users.
+
+For a locally built wheel, use a PEP 508 direct reference so pip selects the
+extra from that wheel's metadata:
+
+```bash
+VLLM_QAIC_WHEEL="$(realpath /path/to/dist/aot/vllm_qaic-*aot*.whl)"
+pip install "vllm_qaic[spd] @ file://${VLLM_QAIC_WHEEL}"
+```
+
+Do not pass `--no-deps` when installing the extra. Arctic Inference is
+currently distributed as a source archive, so pip will attempt to build it
+during installation; that build requires a compatible native build toolchain
+and may fail if one is unavailable. Installing the ordinary wheel without the
+`[spd]` extra remains unchanged.
+
 ---
 
 ## Verification
@@ -449,8 +503,8 @@ After installation, verify the environment is clean:
 ```bash
 # Check torch is CPU-only (no CUDA suffix)
 python -c "import torch; print(torch.__version__)"
-# AOT expected: 2.7.0+cpu
-# PYT expected: 2.11.0+cpu
+# AOT expected: 2.13.0+cpu
+# PYT expected: 2.13.0+cpu
 
 # Verify vllm-qaic loads and registers the QAIC platform plugin
 python -c "import vllm_qaic; print('vllm_qaic OK')"
@@ -471,14 +525,14 @@ All version constants are defined in [`scripts/utility.sh`](../scripts/utility.s
 
 | Constant | Value | Description |
 |---|---|---|
-| `VLLM_VERSION` | `0.23.0` | vLLM release tag |
-| `VLLM_QAIC_VERSION` | `1.23` | vllm-qaic SDK/version tag (used in wheel tag and version suffix) |
-| `TORCH_VERSION_AOT` | `2.7.0+cpu` | CPU torch for AOT (matches QEfficient exact pin) |
-| `TORCHVISION_VERSION_AOT` | `0.22.0+cpu` | torchvision for AOT (keep in sync with torch) |
+| `VLLM_VERSION` | `0.30.0` | vLLM release tag |
+| `VLLM_QAIC_VERSION` | `1.24` | vllm-qaic SDK/version tag (used in wheel tag and version suffix) |
+| `TORCH_VERSION_AOT` | `2.13.0+cpu` | CPU torch for AOT (matches QEfficient exact pin) |
+| `TORCHVISION_VERSION_AOT` | `0.28.0+cpu` | torchvision for AOT (keep in sync with torch) |
 | `TORCH_VERSION_PYT` | `2.13.0+cpu` | CPU torch for PYT |
 | `TORCHVISION_VERSION_PYT` | `0.28.0+cpu` | torchvision for PYT (keep in sync with torch) |
 | `TORCHAUDIO_VERSION_PYT` | `2.11.0+cpu` | torchaudio for PYT (keep in sync with torch) |
-| `QEFF_BRANCH` | `release/v1.23.0` | QEfficient branch/tag |
+| `QEFF_BRANCH` | `main` | QEfficient branch/tag |
 | `TORCH_QAIC_VERSION` | `0.1.0` | torch_qaic wheel version |
 | `VLLM_TARGET_DEVICE_AOT` | `empty` | vLLM build target for AOT mode |
 | `VLLM_TARGET_DEVICE_PYT` | `empty` | vLLM build target for PYT mode |

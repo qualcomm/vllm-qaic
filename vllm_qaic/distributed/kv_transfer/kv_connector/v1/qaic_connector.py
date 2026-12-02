@@ -49,7 +49,7 @@ from qaic_disagg.kv_handoff.protocol import (
     QaicKvHandOffPutReq,
     QaicKvHandOffReqType,
 )
-
+from vllm_qaic.utils.qaic_utils import KVCacheKind
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -148,6 +148,7 @@ class ShmBuffer:
         name: str | None = None,
         create: bool = True,
         use_full_kv_transfer: bool = False,
+        preserve_shape: bool = False,
     ):
         """
         A shared memory buffer implementation, wrapper over shared_memory.SharedMemory
@@ -160,12 +161,22 @@ class ShmBuffer:
         self.name = name
         self.list_of_np_buff = []
         self.cleanup_done = False
+        self.preserve_shape = preserve_shape
         if not isinstance(kv_cache_info, list):
             raise ValueError("shape must be a list")
 
         self.buff_sizes = []
-        for kv_shape, kv_type, _ in kv_cache_info:
-            _kv_shape = self._get_kv_shape(use_full_kv_transfer, kv_shape, num_tokens)
+        # kv_cache_info contains (kv_shape, kv_type, kv_size, kv_kind).
+        for info in kv_cache_info:
+            kv_shape, kv_type, _ = info[:3]
+            kv_kind = info[3] if len(info) > 3 else KVCacheKind.FA
+            _kv_shape = self._get_kv_shape(
+                use_full_kv_transfer,
+                kv_shape,
+                num_tokens,
+                kv_kind,
+                self.preserve_shape,
+            )
             _bytes_of_buffer = 1
             for dim in _kv_shape:
                 _bytes_of_buffer *= dim
@@ -217,29 +228,47 @@ class ShmBuffer:
                 raise ValueError("Shared memory buffer not found") from e
 
         # create list of numpy arrays
-        for i, (kv_shape, kv_type, _) in enumerate(self.kv_cache_info):
+        for i, info in enumerate(self.kv_cache_info):
+            kv_shape, kv_type, _ = info[:3]
+            kv_kind = info[3] if len(info) > 3 else KVCacheKind.FA
+
             with self.get_data(i) as buff:
                 _kv_shape = self._get_kv_shape(
-                    use_full_kv_transfer, kv_shape, num_tokens
+                    use_full_kv_transfer,
+                    kv_shape,
+                    num_tokens,
+                    kv_kind,
+                    self.preserve_shape,
                 )
                 self.list_of_np_buff.append(
                     np.ndarray(_kv_shape, dtype=kv_type, buffer=buff)
                 )
 
     def _get_kv_shape(
-        self, use_full_kv_transfer: bool, kv_shape: tuple, num_tokens: int
+        self,
+        use_full_kv_transfer: bool,
+        kv_shape: tuple,
+        num_tokens: int,
+        kv_kind: KVCacheKind,
+        preserve_shape: bool = False,
     ) -> tuple:
-        if not use_full_kv_transfer and len(kv_shape) > 3:
+        if preserve_shape:
+            # EC embeddings are fixed-size per image; dim0 is NOT a batch dim
+            # (e.g. (num_vision_tokens, hidden)). Preserve the shape verbatim.
+            return tuple(kv_shape)
+        # Recurrent and convolutional state tensors have rank 4, but their
+        # third dimension is not a context dimension. Slice only FA caches.
+        if not use_full_kv_transfer and kv_kind == KVCacheKind.FA and len(kv_shape) > 3:
             seq_len = min(num_tokens, kv_shape[2])
             return (1, kv_shape[1], seq_len) + kv_shape[3:]
-        # Use batch size 1 and keep other dims intact
+        # Use batch size 1 and keep other dims intact.
         return (1,) + kv_shape[1:]
 
-    def cleanup(self):
+    def cleanup(self, unlink: bool = True):
         if not self.cleanup_done:
             self.cleanup_done = True
             self.shared_memory.close()
-            if not self.is_creator:
+            if not self.is_creator and unlink:
                 self.shared_memory.unlink()
             del self.list_of_np_buff
             del self.shared_memory
@@ -251,6 +280,7 @@ class ShmBuffer:
     def get_data(self, current_idx: int = 0):
         start = self.buff_sizes_cum_sum[current_idx - 1] if current_idx > 0 else 0
         end = self.buff_sizes_cum_sum[current_idx]
+        assert self.shared_memory is not None
         assert self.shared_memory.buf is not None
         with memoryview(self.shared_memory.buf[start:end]) as buf:
             yield buf
@@ -268,6 +298,8 @@ class QaicKVCacheBank:
         self.use_full_kv_transfer = (
             os.getenv(VLLM_QAIC_USE_FULL_KV_TRANSFER_ENV, "0") == "1"
         )
+        # EC connector sets this True so ShmBuffer preserves embedding shape.
+        self.preserve_shape = False
 
     def get_Storage(
         self, kv_cache_info: list, num_tokens: int, name: str | None = None
@@ -285,11 +317,12 @@ class QaicKVCacheBank:
             name=name,
             create=create,
             use_full_kv_transfer=self.use_full_kv_transfer,
+            preserve_shape=self.preserve_shape,
         )
         self.MemBank[shm.name] = shm
         return shm.name, shm.list_of_np_buff
 
-    def release_Storage(self, name: str | None = None):
+    def release_Storage(self, name: str | None = None, unlink=True):
         """
         Release a shared memory (SHM) segment from the memory bank.
 
@@ -298,8 +331,10 @@ class QaicKVCacheBank:
           is removed from the `resource_tracker`. In this case, no actual
           cleanup occurs because the resource tracker assumes the creator
           will manage its lifecycle.
-        - If invoked during decode (or by a non-creator), the SHM is
-          explicitly unlinked, ensuring proper cleanup.
+        - If invoked by a non-creator with `unlink=True`, the SHM is
+          explicitly unlinked, ensuring proper cleanup. With `unlink=False`
+          the segment is only closed (e.g. EC consumers, where the ECStore
+          owns the segment lifecycle).
 
         Notes:
         - The `resource_tracker` automatically deletes SHM segments in the
@@ -310,15 +345,19 @@ class QaicKVCacheBank:
         Args:
             name (Optional[str]): The name of the SHM segment to release.
                 If None, defaults to the internally tracked segment name.
+            unlink (bool): Whether a non-creator should unlink the segment.
+                Defaults to True; set False to close without unlinking.
 
         Returns:
             None
         """
-        assert name in self.MemBank, f"Storage {name} not found in MemBank"
+        if name not in self.MemBank:
+            logger.debug("Storage %s not found in MemBank; nothing to release", name)
+            return
         shm = self.MemBank[name]
         if shm.is_creator:
             resource_tracker.unregister(shm.shared_memory._name, "shared_memory")
-        shm.cleanup()
+        shm.cleanup(unlink=unlink)
         del self.MemBank[name]
 
     def cleanup(self):
@@ -346,6 +385,9 @@ class QaicConnector(KVConnectorBase_V1):
         self.kv_rank = vllm_config.kv_transfer_config.kv_rank
         self.kv_port = vllm_config.kv_transfer_config.kv_port
         self.is_producer = self.kv_role == "kv_producer"
+        self.truncate_prefill_prompt = (
+            self.is_producer and vllm_config.model_config.is_hybrid
+        )
         self.mem_bank = QaicKVCacheBank()
         self.shm_tracker: Queue = Queue()
         self.force_clean_up_threshold = (
@@ -630,7 +672,7 @@ class QaicConnector(KVConnectorBase_V1):
         from save_kv_layer is complete before finishing the forward.
 
         This prevents overwrites of paged KV buffer before saving done.
-        NOTE: Currently aysc KV cache transfer is not supported.
+        NOTE: Currently async KV cache transfer is not supported.
         """
         return
 
@@ -659,10 +701,43 @@ class QaicConnector(KVConnectorBase_V1):
         # NOTE: We assume KV store will not have tokens required by producer.
         # This will change is case of KV sharing
         if self.is_producer:
+            if self.truncate_prefill_prompt:
+                self._truncate_last_prompt_token(request)
             return 0, False
 
         # NOTE: We assume KV store will always have tokens ready in case of consumer.
         return (request.num_prompt_tokens - 1) - num_computed_tokens, False
+
+    @staticmethod
+    def _truncate_last_prompt_token(request: "Request") -> None:
+        """Prefill only N-1 prompt tokens on the producer.
+
+        Hybrid models only. The consumer recomputes the last prompt token.
+        If the producer also computed it, recurrent (GDN) state would apply
+        that token twice.
+        Mirrors upstream NIXL ``_truncate_mamba_request_for_prefill``.
+        """
+        params = request.kv_transfer_params
+        if (
+            params is None
+            or params.get("_p_side_truncated")
+            or request.prompt_token_ids is None
+            or request.num_prompt_tokens <= 1
+        ):
+            return
+        params["_p_side_dropped_token"] = request.prompt_token_ids.pop()
+        request._all_token_ids.pop()
+        request.num_prompt_tokens -= 1
+        request.max_tokens = 1
+        params["_p_side_truncated"] = True
+
+    @staticmethod
+    def _handoff_token_ids(request: "Request") -> list[int]:
+        """Prompt token ids for the hand-off hash, incl. any dropped token."""
+        dropped = (request.kv_transfer_params or {}).get("_p_side_dropped_token")
+        if dropped is None:
+            return request.prompt_token_ids
+        return [*request.prompt_token_ids, dropped]
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -687,6 +762,17 @@ class QaicConnector(KVConnectorBase_V1):
             )
         return handoff_id
 
+    @staticmethod
+    def _num_scheduled_prompt_tokens(
+        scheduler_output: SchedulerOutput, req_id: str
+    ) -> int:
+        # vLLM >= 0.30 pads a waiting request with a single new token (e.g. a
+        # disagg consumer after the KV transfer) to 1 + K tokens with K
+        # placeholder drafts. Those are not prompt tokens; counting them would
+        # mark the prefill as partial and reload the consumed KV next step.
+        num_spec = len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))
+        return scheduler_output.num_scheduled_tokens[req_id] - num_spec
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -704,7 +790,7 @@ class QaicConnector(KVConnectorBase_V1):
         total_need_load = 0
         for new_req in scheduler_output.scheduled_new_reqs:
             total_prefill_tokens = (
-                scheduler_output.num_scheduled_tokens[new_req.req_id]
+                self._num_scheduled_prompt_tokens(scheduler_output, new_req.req_id)
                 + new_req.num_computed_tokens
             )
             if new_req.req_id in self._request_tracker:
@@ -713,7 +799,9 @@ class QaicConnector(KVConnectorBase_V1):
                 )
                 block_id = new_req.block_ids[0][0]
                 meta.add_request(
-                    token_ids=new_req.prompt_token_ids,
+                    token_ids=self._handoff_token_ids(
+                        self._request_tracker[new_req.req_id].request
+                    ),
                     is_store=self.is_producer and not is_partial_prefill,
                     is_partial_prefill=is_partial_prefill,
                     block_id=block_id,
@@ -732,7 +820,7 @@ class QaicConnector(KVConnectorBase_V1):
         cached_reqs = scheduler_output.scheduled_cached_reqs
         for i, req_id in enumerate(cached_reqs.req_ids):
             total_prefill_tokens = (
-                scheduler_output.num_scheduled_tokens[req_id]
+                self._num_scheduled_prompt_tokens(scheduler_output, req_id)
                 + cached_reqs.num_computed_tokens[i]
             )
             if req_id in self._request_tracker:
@@ -743,7 +831,9 @@ class QaicConnector(KVConnectorBase_V1):
                 cached_block_id = self._request_tracker[req_id].block_id
                 assert cached_block_id is not None
                 meta.add_request(
-                    token_ids=self._request_tracker[req_id].request.prompt_token_ids,
+                    token_ids=self._handoff_token_ids(
+                        self._request_tracker[req_id].request
+                    ),
                     is_store=self.is_producer and not is_partial_prefill,
                     is_partial_prefill=is_partial_prefill,
                     block_id=cached_block_id,

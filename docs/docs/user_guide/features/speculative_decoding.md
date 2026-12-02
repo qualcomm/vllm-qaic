@@ -11,6 +11,12 @@ Speculative decoding (SpD) accelerates token generation by using a fast proposer
     is needed for SpD or normal AOT serving. The dedicated parity environment must
     be installed with `TRITON_CPU=1` to run mandatory Tier A Numba/Triton tests.
 
+!!! note "Eager (PYT) mode"
+    In PYT (eager) mode only `ngram` and `suffix` are supported; `draft_model`
+    and `dflash` require AOT mode. The eager rejection sampler runs upstream's
+    Triton kernels through the Qualcomm Triton backend instead of Numba. `suffix` requires
+    `arctic-inference` (`pip install vllm-qaic[spd]`).
+
 ## Methods
 
 Cloud AI supports four speculative decoding methods:
@@ -33,15 +39,16 @@ llm = LLM(
     model="meta-llama/Llama-3.1-8B-Instruct",
     max_num_seqs=8,
     max_model_len=2048,
-    long_prefill_token_threshold=128,
     quantization="mxfp6",
     kv_cache_dtype="mxint8",
+    additional_config={"override_qaic_config": {"prefill_seq_len": 128}},
     speculative_config={
         "method": "ngram",
         "num_speculative_tokens": 5,
     },
 )
-```text
+```
+
 **Docker example:**
 
 ```bash
@@ -57,7 +64,8 @@ docker run --rm -it --network host \
   --quantization mxfp6 \
   --kv-cache-dtype mxint8 \
   --speculative-config '{"method":"ngram","num_speculative_tokens":5}'
-```text
+```
+
 ## Draft-Model Speculative Decoding
 
 Uses a lightweight model (e.g., Llama-3.2-1B) to propose tokens for a larger target model (e.g., Llama-3.1-8B):
@@ -69,13 +77,13 @@ llm = LLM(
     model="meta-llama/Llama-3.1-8B-Instruct",
     max_num_seqs=4,
     max_model_len=2048,
-    long_prefill_token_threshold=128,
     quantization="mxfp6",
     kv_cache_dtype="mxint8",
     additional_config={
         "override_qaic_config": {
             "device_group": [0, 1, 2, 3],
             "num_cores": 10,       # 10 cores for target model
+            "prefill_seq_len": 128,
         },
         "draft_override_qaic_config": {
             "device_group": [0, 1, 2, 3],   # Same device
@@ -88,7 +96,8 @@ llm = LLM(
         "num_speculative_tokens": 3,
     },
 )
-```text
+```
+
 **Docker example:**
 
 ```bash
@@ -106,7 +115,8 @@ docker run --rm -it --network host \
   --kv-cache-dtype mxint8 \
   --speculative-config '{"method":"draft_model","model":"meta-llama/Llama-3.2-1B-Instruct","num_speculative_tokens":3}' \
   --additional-config '{"override_qaic_config":{"device_group":[0,1,2,3],"num_cores":10},"draft_override_qaic_config":{"device_group":[0,1,2,3],"num_cores":6}}'
-```text
+```
+
 !!! info "QEfficient Reference"
     Draft model compilation requires separate QPC generation. See the
     [QEfficient SpD Guide](https://quic.github.io/efficient-transformers/speculative_decoding.html)
@@ -126,14 +136,13 @@ llm = LLM(
     model="Qwen/Qwen3-4B",
     max_num_seqs=4,
     max_model_len=4096,
-    long_prefill_token_threshold=128,  # TLM prefill_seq_len (multiple of block_size)
     quantization="mxfp6",
     kv_cache_dtype="mxint8",
     additional_config={
         "override_qaic_config": {
             "device_group": device_group,
             "num_cores": 8,
-            "prefill_seq_len": 128,
+            "prefill_seq_len": 128,  # TLM prefill_seq_len (multiple of block_size)
             "mxfp6_matmul": True,
             "mxint8_kv_cache": True,
             "mos": 1,
@@ -182,7 +191,7 @@ docker run --rm -it --network host \
     for details.
 
 !!! note "TLM `prefill_seq_len` must be a multiple of `block_size`"
-    The target model's `prefill_seq_len` (`long_prefill_token_threshold`) must be
+    The target model's `prefill_seq_len` must be
     an exact multiple of the DLM's `block_size`, since prefill chunks are fanned
     out into `block_size`-sized sub-blocks for the DLM.
 
@@ -197,7 +206,8 @@ Per QID (16 NSP cores):
 +--------------------+----------------+
 
 Applied across QID 0-3 -- both models share the same device group.
-```text
+```
+
 No additional hardware is required — both models run on the same device.
 
 !!! note "Default allocation"
@@ -212,27 +222,6 @@ No additional hardware is required — both models run on the same device.
     | `override_qaic_config.num_cores` | Compute for verification (target) | 10-12 for 8B models |
     | `draft_override_qaic_config.num_cores` | Compute for proposing (draft) | 4-6 for 1B models |
     | `max_num_seqs` | Batch size | Lower batch = higher acceptance rate |
-
-!!! tip "LD_PRELOAD libiomp5 for CPU-bound SpD proposers (AOT mode)"
-    For AOT mode, `ngram`/`suffix` SpD proposers run on host CPU and benefit
-    from Intel OpenMP (`libiomp5.so`) runtime tuning — on both Intel **and**
-    AMD hosts. Benchmarks on an AMD EPYC host showed meaningful throughput
-    gains for CPU-bound proposers like `ngram`, with the improvement growing
-    at higher batch sizes (actual gains are workload-dependent).
-
-    ```bash
-    # install Intel OpenMP (provides libiomp5.so) into your active venv
-    pip install intel-openmp
-
-    # manually find the path
-    IOMP_PATH=$(find "$(python -c 'import sysconfig; print(sysconfig.get_paths()["data"])')" -iname "libiomp5.so" | head -1)
-
-    # add it to LD_PRELOAD
-    export LD_PRELOAD="$IOMP_PATH:$LD_PRELOAD"
-    ```
-
-    When `libiomp5.so` is on `LD_PRELOAD`, vllm-qaic sets `KMP_BLOCKTIME=1` and
-    `KMP_TPAUSE=0`. Set `VLLM_DISABLE_LD_PRELOAD_OPT=1` to opt out of this tuning.
 
 ## SpD with Disaggregated Serving
 

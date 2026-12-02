@@ -30,7 +30,8 @@
 #   - vllm is installed from source with target device "empty" (no C++ build)
 #   - vllm_qaic itself compiles Hexagon kernel C++ extensions — build-essential
 #     and cmake are required; QAIC_DEVICE_ARCH controls which sources compile
-#   - No triton-cpu step (PYT mode has no equivalent)
+#   - No triton-cpu step; instead optional triton-qaic (TRITON_QAIC=1): SDK
+#     Triton-QAIC wheel + triton_kernels
 #   - Rust frontend build (VLLM_BUILD_RUST) is shared with Dockerfile.aot —
 #     it's independent of the AOT/PYT backend split
 #   - TORCH_QAIC_INSTALLED is not set (auto-detected = 1 via torch_qaic import)
@@ -38,14 +39,14 @@
 # Build commands
 # --------------
 #   # Standalone base:
-#   docker build --target pyt-base -t vllm-qaic-pyt-base:1.23 .
+#   docker build --target pyt-base -t vllm-qaic-pyt-base:1.24 .
 #
 #   # Release (default pins):
-#   docker build --target release -f docker/Dockerfile.pyt -t vllm-qaic-pyt:1.23 .
+#   docker build --target release -f docker/Dockerfile.pyt -t vllm-qaic-pyt:1.24 .
 #
 #   # Release (AI200 device):
 #   docker build --target release -f docker/Dockerfile.pyt \
-#     --build-arg QAIC_DEVICE_ARCH=v81 -t vllm-qaic-pyt:1.23-v81 .
+#     --build-arg QAIC_DEVICE_ARCH=v81 -t vllm-qaic-pyt:1.24-v81 .
 #
 #   # CI (current checkout):
 #   docker build --target ci -f docker/Dockerfile.pyt -t vllm-qaic-pyt:ci .
@@ -65,19 +66,23 @@
 #   # Wheel with an overridden filename:
 #   docker buildx build --target wheel -f docker/Dockerfile.pyt \
 #     --build-arg PYTHON_VERSION=3.11 \
-#     --build-arg WHEEL_NAME=vllm_qaic-1.23.0+pyt-cp311-cp311-linux_x86_64.whl \
+#     --build-arg WHEEL_NAME=vllm_qaic-1.24.0+pyt-cp311-cp311-linux_x86_64.whl \
 #     --output type=local,dest=./dist/pyt/py311 .
+#
+#   # Any target — also install triton-qaic (SDK Triton-QAIC wheel + triton_kernels):
+#   docker build --target release -f docker/Dockerfile.pyt \
+#     --build-arg TRITON_QAIC=1 -t vllm-qaic-pyt:1.24-triton .
 #
 #   # Any target — also build vllm's experimental Rust OpenAI frontend
 #   # (vllm-rs). See docs/installation.md for known caveats.
 #   docker build --target release -f docker/Dockerfile.pyt \
-#     --build-arg VLLM_BUILD_RUST=1 -t vllm-qaic-pyt:1.23-rust .
+#     --build-arg VLLM_BUILD_RUST=1 -t vllm-qaic-pyt:1.24-rust .
 #
 #   # Rust toolchain from a mirror / internal registry instead of Docker Hub:
 #   docker build --target release -f docker/Dockerfile.pyt \
 #     --build-arg VLLM_BUILD_RUST=1 \
 #     --build-arg RUST_IMAGE=my.registry.internal:5000/mirror/rust:1.90-slim \
-#     -t vllm-qaic-pyt:1.23-rust .
+#     -t vllm-qaic-pyt:1.24-rust .
 #
 # The BASE_IMAGE must have the QAIC Platform and Apps SDKs installed
 # (i.e. /opt/qti-aic/ present with torch_qaic wheels).
@@ -110,13 +115,21 @@ ARG RUST_IMAGE="docker.io/library/rust:${RUST_VERSION}-slim"
 # ---------------------------------------------------------------------------
 # Shared stack version pins — defaults mirror scripts/utility.sh.
 # ---------------------------------------------------------------------------
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG TORCH_VERSION_PYT="2.13.0+cpu"
 ARG TORCHVISION_VERSION_PYT="0.28.0+cpu"
 ARG TORCHAUDIO_VERSION_PYT="2.11.0+cpu"
 ARG VLLM_TARGET_DEVICE_PYT="empty"
 ARG TORCH_QAIC_BASE_PATH="/opt/qti-aic/integrations/torch_qaic"
+
+# ---------------------------------------------------------------------------
+# triton-qaic — optional; default OFF. Installs the SDK Triton-QAIC wheel and
+# triton_kernels (pinned to the tag vllm 0.30.0 pins).
+# ---------------------------------------------------------------------------
+ARG TRITON_QAIC="0"
+ARG TRITON_QAIC_BASE_PATH="/opt/qti-aic/integrations/triton_qaic"
+ARG TRITON_KERNELS_REF="v3.5.1"
 
 # ---------------------------------------------------------------------------
 # Device architecture for Hexagon kernel C++ extension compile.
@@ -140,7 +153,7 @@ ARG VLLM_BRANCH=""
 # ---------------------------------------------------------------------------
 # Release-specific
 # ---------------------------------------------------------------------------
-ARG VLLM_QAIC_GIT_REF="v0.23.0"
+ARG VLLM_QAIC_GIT_REF="main"
 
 # ---------------------------------------------------------------------------
 # CI-specific (both empty → use build-context COPY)
@@ -182,6 +195,7 @@ FROM ${RUST_IMAGE} AS rust-toolchain
 #   4b. step2c    : rust frontend build (optional)
 #   5. step3      : vllm deps + vllm install from the local clone, then
 #                   delete it
+#   6. step4      : triton-qaic (optional, TRITON_QAIC=1)
 # ===========================================================================
 # hadolint ignore=DL3006
 FROM ${BASE_IMAGE} AS pyt-base
@@ -204,7 +218,6 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_NO_PROGRESS=1 \
     UV_HTTP_TIMEOUT=500 \
-    UV_INDEX_STRATEGY=unsafe-best-match \
     UV_CACHE_DIR=/var/cache/uv
 
 # Rust toolchain from the COPY above. Not leaked into release/ci/dev/wheel —
@@ -221,8 +234,8 @@ SHELL ["/bin/bash", "-c"]
 # instruction can lose their RUN-scope binding in Docker BuildKit.
 ARG VENV="/opt/venv-pyt"
 ARG PYTHON_VERSION="3.12"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG TORCH_VERSION_PYT="2.13.0+cpu"
 ARG TORCHVISION_VERSION_PYT="0.28.0+cpu"
 ARG TORCHAUDIO_VERSION_PYT="2.11.0+cpu"
@@ -232,12 +245,15 @@ ARG QAIC_DEVICE_ARCH="v68"
 ARG VLLM_BUILD_RUST="1"
 ARG VLLM_PR=""
 ARG VLLM_BRANCH=""
+ARG TRITON_QAIC="0"
+ARG TRITON_QAIC_BASE_PATH="/opt/qti-aic/integrations/triton_qaic"
+ARG TRITON_KERNELS_REF="v3.5.1"
 
 # ---------------------------------------------------------------------------
 # Layer 1 — infra: system packages + uv-managed python + build tools (merged)
 # build-essential + cmake: needed to compile vllm_qaic's Hexagon kernel C++
 # extensions from csrc/ during pip install. Python comes from uv (not apt)
-# so PYTHON_VERSION can be any of 3.10/3.11/3.12 regardless of what the base
+# so PYTHON_VERSION can be any of 3.11/3.12/3.13 regardless of what the base
 # image's apt repos carry — uv's standalone CPython builds ship their own
 # headers, so no python3.X-dev package is needed either.
 # NOTE: the uv-installed Python must NOT sit under a cache mount — uv venv
@@ -254,7 +270,7 @@ RUN --mount=type=cache,sharing=locked,target=/var/cache/apt \
         git && \
     uv python install ${PYTHON_VERSION} && \
     uv venv ${VENV} --python ${PYTHON_VERSION} --seed && \
-    PATH="${VENV}/bin:${PATH}" uv pip install -r /src/vllm-qaic/requirements/build.txt
+    PATH="${VENV}/bin:${PATH}" VIRTUAL_ENV="${VENV}" uv pip install -r /src/vllm-qaic/requirements/build.txt
 
 ENV PATH="${VENV}/bin:${PATH}" \
     VIRTUAL_ENV="${VENV}"
@@ -340,6 +356,27 @@ RUN --mount=type=cache,sharing=locked,target=/var/cache/uv \
         --no-build-isolation --no-deps /src/vllm && \
     rm -rf /src/vllm
 
+# ---------------------------------------------------------------------------
+# Layer 6 — step4: triton-qaic (optional, TRITON_QAIC=1)
+# SDK Triton-QAIC wheel (Hexagon backend) from ${TRITON_QAIC_BASE_PATH}/py<ver>,
+# plus triton_kernels (not on PyPI) from triton-lang/triton @ TRITON_KERNELS_REF.
+# Any existing triton is removed first (a PyPI build has no Hexagon backend).
+# --no-deps keeps a PyPI triton from being pulled back in.
+# ---------------------------------------------------------------------------
+RUN --mount=type=cache,sharing=locked,target=/var/cache/uv \
+    if [ "${TRITON_QAIC}" = "1" ]; then \
+        PYVER="py$(echo "${PYTHON_VERSION}" | tr -d '.')" && \
+        if ! ls "${TRITON_QAIC_BASE_PATH}/${PYVER}"/triton-*.whl >/dev/null 2>&1; then \
+            echo "ERROR: no triton wheel in ${TRITON_QAIC_BASE_PATH}/${PYVER}" >&2; exit 1; \
+        fi && \
+        { uv pip uninstall triton 2>/dev/null || true; } && \
+        uv pip install --no-deps "${TRITON_QAIC_BASE_PATH}/${PYVER}"/triton-*.whl && \
+        uv pip install --no-deps --reinstall \
+            "triton_kernels @ git+https://github.com/triton-lang/triton.git@${TRITON_KERNELS_REF}#subdirectory=python/triton_kernels"; \
+    else \
+        echo "INFO: triton-qaic skipped (TRITON_QAIC=${TRITON_QAIC})"; \
+    fi
+
 ENV VLLM_PLUGINS="qaic"
 
 # ===========================================================================
@@ -349,9 +386,9 @@ ENV VLLM_PLUGINS="qaic"
 FROM pyt-base AS release-builder
 
 ARG VENV="/opt/venv-pyt"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
-ARG VLLM_QAIC_GIT_REF="v0.23.0"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
+ARG VLLM_QAIC_GIT_REF="main"
 ARG QAIC_DEVICE_ARCH="v68"
 
 COPY setup.py /src/vllm-qaic-setup.py
@@ -383,8 +420,8 @@ ENV PATH="${VENV}/bin:${PATH}" \
 FROM pyt-base AS ci-builder
 
 ARG VENV="/opt/venv-pyt"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG VLLM_QAIC_PR=""
 ARG VLLM_QAIC_BRANCH=""
 ARG QAIC_DEVICE_ARCH="v68"
@@ -434,8 +471,8 @@ ENV PATH="${VENV}/bin:${PATH}" \
 FROM pyt-base AS dev-builder
 
 ARG VENV="/opt/venv-pyt"
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG QAIC_DEVICE_ARCH="v68"
 ARG VLLM_TARGET_DEVICE_PYT="empty"
 ARG VLLM_PR=""
@@ -507,13 +544,13 @@ CMD ["bash"]
 #
 #   # Custom wheel filename:
 #   docker buildx build --target wheel -f docker/Dockerfile.pyt \
-#     --build-arg WHEEL_NAME=vllm_qaic-1.23.0+pyt-cp311-cp311-linux_x86_64.whl \
+#     --build-arg WHEEL_NAME=vllm_qaic-1.24.0+pyt-cp311-cp311-linux_x86_64.whl \
 #     --output type=local,dest=./dist/pyt/py311 .
 # ===========================================================================
 FROM pyt-base AS wheel-builder
 
-ARG VLLM_VERSION="0.23.0"
-ARG VLLM_QAIC_VERSION="1.23"
+ARG VLLM_VERSION="0.30.0"
+ARG VLLM_QAIC_VERSION="1.24"
 ARG QAIC_DEVICE_ARCH="v68"
 ARG WHEEL_NAME=""
 
