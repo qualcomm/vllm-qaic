@@ -41,6 +41,34 @@ def test_add_rms_norm(gemma):
 
 
 @requires_qaic
+@pytest.mark.parametrize("gemma", [False, True])
+def test_rms_norm_layer_fused_residual(gemma):
+    # The layers pass the raw weight and let is_gemma apply Gemma's (1 + w)
+    # offset in the kernel; guard against the offset being lost or doubled.
+    from types import SimpleNamespace
+
+    from vllm.config import CompilationConfig, set_current_vllm_config
+
+    from vllm_qaic.ops.layernorm import QAicGemmaRMSNorm, QAicRMSNorm
+
+    h, eps = 1024, 1e-6
+    with set_current_vllm_config(
+        SimpleNamespace(compilation_config=CompilationConfig(custom_ops=["all"]))
+    ):
+        layer = (QAicGemmaRMSNorm if gemma else QAicRMSNorm)(h, eps=eps)
+    x = torch.randn(8, h, dtype=torch.float16)
+    r = torch.randn(8, h, dtype=torch.float16)
+    w = torch.randn(h, dtype=torch.float16)
+    layer.weight.data = w.to("qaic")
+    s = x.float() + r.float()
+    ww = w.float() + 1 if gemma else w.float()
+    ref = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + eps) * ww
+    out, res = layer.forward_oot(x.to("qaic"), r.to("qaic"))
+    torch.testing.assert_close(out.cpu().float(), ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(res.cpu().float(), s, rtol=2e-3, atol=2e-3)
+
+
+@requires_qaic
 def test_topk_softmax():
     t, e, k = 16, 64, 4
     g = torch.randn(t, e, dtype=torch.float32)

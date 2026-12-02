@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 import time
 
 import torch
@@ -18,6 +17,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
+import vllm_qaic.envs as qaic_envs
 from vllm_qaic._custom_ops import (
     gdn_conv1d_prefill_hexagon,
     gdn_conv1d_update_hexagon,
@@ -30,7 +30,7 @@ from vllm_qaic.logger import init_logger
 logger = init_logger(__name__)
 
 # Env-gated timing for diagnosing the GDN forward cost. Set VLLM_QAIC_GDN_TIMING=1.
-_GDN_TIMING = os.environ.get("VLLM_QAIC_GDN_TIMING", "0") == "1"
+_GDN_TIMING = qaic_envs.VLLM_QAIC_GDN_TIMING
 
 
 class QaicQwenGDNAttention(QwenGatedDeltaNetAttention):

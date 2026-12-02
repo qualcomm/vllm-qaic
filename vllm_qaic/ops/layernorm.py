@@ -77,6 +77,7 @@ class QAicRMSNorm(RMSNorm):
                     self.weight,
                     self.variance_epsilon,
                     residual,
+                    False,
                 )
                 return normed, new_residual
             normed, new_residual = _call_hexagon_rms_norm(
@@ -115,7 +116,7 @@ class QAicGemmaRMSNorm(GemmaRMSNorm):
         if residual is not None:
             if _fused_add_rms_norm_supported(x, residual, self.weight):
                 normed, new_residual = torch.ops.qaic.add_rms_norm(
-                    x, [x.shape[-1]], 1.0 + self.weight, self.variance_epsilon, residual
+                    x, [x.shape[-1]], self.weight, self.variance_epsilon, residual, True
                 )
                 return normed, new_residual
             normed, new_residual = _call_hexagon_rms_norm(
