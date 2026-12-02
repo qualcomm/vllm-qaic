@@ -13,7 +13,7 @@ import time
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from queue import Queue
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -1382,12 +1382,71 @@ class QaicModelRunnerAoT(GPUModelRunner):
             .astype(np.float32),
         }
 
+    @staticmethod
+    def _strip_waiting_spec_padding(
+        scheduler_output: SchedulerOutput,
+    ) -> SchedulerOutput:
+        """Drop vLLM >= 0.30's ``-1`` placeholder drafts on waiting requests.
+
+        A waiting request with one token left (disagg consumer after the KV
+        transfer, or a full prefix-cache hit) is padded to ``1 + K``; QAIC runs
+        it with the K=0 decode kernel. Returns a shallow copy because the
+        scheduler may share this object and rolls back from its padded view.
+        """
+        spec = scheduler_output.scheduled_spec_decode_tokens
+        if not spec:
+            return scheduler_output
+        # Only running requests carry real drafts.
+        waiting = {r.req_id for r in scheduler_output.scheduled_new_reqs}
+        waiting |= scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        padded = [r for r in waiting if r in spec and all(t == -1 for t in spec[r])]
+        if not padded:
+            return scheduler_output
+        spec = dict(spec)
+        num_scheduled = dict(scheduler_output.num_scheduled_tokens)
+        total = scheduler_output.total_num_scheduled_tokens
+        num_pads = {}
+        for req_id in padded:
+            num_pads[req_id] = len(spec.pop(req_id))
+            num_scheduled[req_id] -= num_pads[req_id]
+            total -= num_pads[req_id]
+        stripped = replace(
+            scheduler_output,
+            num_scheduled_tokens=num_scheduled,
+            total_num_scheduled_tokens=total,
+            scheduled_spec_decode_tokens=spec,
+        )
+        # The scheduler built the grammar bitmask from the padded drafts.
+        stripped.qaic_spec_padding = num_pads  # type: ignore[attr-defined]
+        return stripped
+
+    @staticmethod
+    def _unpad_grammar_output(
+        scheduler_output: SchedulerOutput, grammar_output: GrammarOutput
+    ) -> GrammarOutput:
+        """Drop the grammar bitmask rows of drafts removed by the padding strip."""
+        num_pads = getattr(scheduler_output, "qaic_spec_padding", None)
+        if not num_pads:
+            return grammar_output
+        spec = scheduler_output.scheduled_spec_decode_tokens
+        keep: list[int] = []
+        row = 0
+        for req_id in grammar_output.structured_output_request_ids:
+            num_rows = 1 + len(spec.get(req_id, ()))
+            keep.extend(range(row, row + num_rows))
+            row += num_rows + num_pads.get(req_id, 0)
+        return replace(
+            grammar_output, grammar_bitmask=grammar_output.grammar_bitmask[keep]
+        )
+
     @torch.inference_mode()
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        if self.speculative_config is not None:
+            scheduler_output = self._strip_waiting_spec_padding(scheduler_output)
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         with (
             record_function_or_nullcontext("qaic_model_runner: preprocess"),
@@ -1873,7 +1932,10 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     "grammar_output must be None"
                 )
             apply_grammar_bitmask(
-                scheduler_output, grammar_output, self.input_batch, logits
+                scheduler_output,
+                self._unpad_grammar_output(scheduler_output, grammar_output),
+                self.input_batch,
+                logits,
             )
 
         if self.is_kv_producer:
@@ -2001,8 +2063,11 @@ class QaicModelRunnerAoT(GPUModelRunner):
         spec_config = self.speculative_config
         assert spec_config is not None
         assert self.drafter is not None
+        # QPCs are compiled for a fixed K (the platform rejects dynamic SD).
+        num_spec_tokens = spec_config.num_speculative_tokens
         if spec_config.method == "ngram":
             draft_token_ids = self.drafter.propose(  # type: ignore[call-arg]
+                num_spec_tokens,
                 sampled_token_ids,
                 self.input_batch.num_tokens_no_spec,
                 self.input_batch.token_ids_cpu,
@@ -2016,7 +2081,10 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 np.int32, copy=False
             )
             draft_token_ids = self.drafter.propose(  # type: ignore[call-arg]
-                self.input_batch, sampled_token_ids, slot_mappings=slot_mappings
+                num_spec_tokens,
+                self.input_batch,
+                sampled_token_ids,
+                slot_mappings=slot_mappings,
             )
             self.input_batch.token_ids_cpu = token_ids_cpu_orig
         elif spec_config.uses_draft_model():
