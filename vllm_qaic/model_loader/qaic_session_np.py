@@ -40,8 +40,6 @@ logger = init_logger(__name__)
 BFLOAT16_STORAGE_DTYPE = np.dtype(np.float16)
 BFLOAT16_TYPE = getattr(aicapi, "BFLOAT16_TYPE", None)
 
-_MINIMAX_M3_DENSE_LAYER_COUNT = 3
-
 
 def float_to_bfloat16_storage(values: Any) -> np.ndarray:
     """Return raw BF16 storage compatible with QEfficient and LRT bindings.
@@ -196,23 +194,6 @@ class QAICInferenceSession:
         self.binding_index_map = {
             binding.name: binding.index for binding in self.bindings
         }
-        logger.info(
-            "QPC input bindings: %s",
-            [
-                (binding.name, tuple(binding.dims), binding.type)
-                for binding in self.bindings
-                if binding.dir == aicapi.BUFFER_IO_TYPE_INPUT
-            ],
-        )
-        logger.info(
-            "QPC output bindings: %s",
-            [
-                (binding.name, tuple(binding.dims), binding.type)
-                for binding in self.bindings
-                if binding.dir == aicapi.BUFFER_IO_TYPE_OUTPUT
-            ],
-        )
-
         # Create and load Program
         prog_properties = qaicrt.QAicProgramProperties()
         # MoE models needs high timeout due to expert parallelism
@@ -259,8 +240,12 @@ class QAICInferenceSession:
             arch.lower().replace("_", "").replace("-", "")
             for arch in (model_arch_hf or [])
         ]
-        self._is_minimax_m3 = any("minimaxm3" in arch for arch in normalized_architectures)
-        self._is_deepseek_v4 = any("deepseekv4" in arch for arch in normalized_architectures)
+        self._is_minimax_m3 = any(
+            "minimaxm3" in arch for arch in normalized_architectures
+        )
+        self._is_deepseek_v4 = any(
+            "deepseekv4" in arch for arch in normalized_architectures
+        )
 
         self.decode_buff_map = []
         for name in self.input_names:
@@ -294,10 +279,6 @@ class QAICInferenceSession:
         if not self.decode_buff_map:
             for name, binding_index in self.prefill_buff_map:
                 self.kv_cache_info.append(self._make_kv_cache_info(name, binding_index))
-        logger.info("Decode KV bindings: %s", self.decode_buff_map)
-        logger.info("Prefill KV bindings: %s", self.prefill_buff_map)
-        logger.info("KV cache info: %s", self.kv_cache_info)
-
         # Hybrid KV detected if more than one KV shape found
         _num_kv_cache_info = len(set(self.kv_cache_info))
         self.is_hybrid_kv = _num_kv_cache_info > 1
@@ -338,12 +319,12 @@ class QAICInferenceSession:
         elif self._is_deepseek_v4:
             transform_category = {
                 KVCacheKind.CSA0: "T2",
-                KVCacheKind.CSA1: "T1",
-                KVCacheKind.CSA2: "T1",
+                KVCacheKind.CSA1: "T3",
+                KVCacheKind.CSA2: "T4",
                 KVCacheKind.CSA3: "T3",
                 KVCacheKind.CSA4: "T3",
                 KVCacheKind.HCA0: "T2",
-                KVCacheKind.HCA1: "T1",
+                KVCacheKind.HCA1: "T4",
                 KVCacheKind.HCA2: "T3",
                 KVCacheKind.HCA3: "T3",
                 KVCacheKind.SWA: "T3",
@@ -395,9 +376,9 @@ class QAICInferenceSession:
                 return KVCacheKind.CSA1
             if "indexer_kv_cache" in lower_name:
                 return KVCacheKind.CSA2
-            if "comp_state" in lower_name or "compressor_kv_state" in lower_name:
+            if "compressor_kv_state" in lower_name:
                 return KVCacheKind.CSA3
-            if "idx_state" in lower_name or "indexer_kv_state" in lower_name:
+            if "indexer_kv_state" in lower_name:
                 return KVCacheKind.CSA4
             if "compressor_score_state" in lower_name:
                 return KVCacheKind.CSA3
@@ -421,8 +402,6 @@ class QAICInferenceSession:
                 "local_kv_cache",
                 "compressed_kv_cache",
                 "indexer_kv_cache",
-                "comp_state",
-                "idx_state",
                 "compressor_kv_state",
                 "compressor_score_state",
                 "indexer_kv_state",
@@ -640,7 +619,8 @@ class QAICInferenceSession:
         buffer_idx_to_buffer = []
         for buffer_name, buffer in dict_in.items():
             if buffer_name not in self.binding_index_map:
-                logger.warning("Buffer: %s not found", buffer_name)
+                if buffer_name != "batch_index":
+                    logger.warning("Buffer: %s not found", buffer_name)
                 continue
             buffer_index: int = self.binding_index_map[buffer_name]
             if buffer is None:
@@ -733,8 +713,9 @@ class QAICInferenceSession:
                 dim_specs.append({"start": 0, "size": axis_size})
             dim_specs.append({"start": 0, "size": shape[-1]})
             kv_kind = self._classify_kv_binding(name)
-            if kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
-                dim_specs[2]["start"] = "ctx_start"
+            if kv_kind.granularity == KVGranularity.PARTIAL:
+                ctx_axis = 2 if len(shape) >= 4 else 1
+                dim_specs[ctx_axis]["start"] = "ctx_start"
             buffer_specs.append(
                 {
                     "Name": name,

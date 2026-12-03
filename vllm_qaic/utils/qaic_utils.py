@@ -73,40 +73,74 @@ class KVCacheInfo:
     granularity: KVGranularity
     transform_category: str | None
 
-    @staticmethod
-    def _t1(cache: np.ndarray, cp: int) -> np.ndarray:
+    def _t1(self, cache: np.ndarray, cp: int, index_block_size: int = 1) -> np.ndarray:
+        from vllm_qaic.model_loader.m3_kv_layout import (
+            attention_cp1_to_cpn,
+            index_cp1_to_cpn,
+        )
+
         if cache.ndim == 3:
             cache = cache[:, None]
         batch, heads, slots, features = cache.shape
-        padded_slots = -(-slots // cp) * cp
+        use_index_layout = self.kv_kind == KVCacheKind.INDEX
+        block_size = index_block_size if use_index_layout else 1
+        alignment = cp * block_size
+        padded_slots = -(-slots // alignment) * alignment
         if padded_slots != slots:
-            cache = np.pad(cache, ((0, 0), (0, 0), (0, padded_slots - slots), (0, 0)))
-        grouped = cache.reshape(batch, heads, padded_slots // cp, cp, features)
-        rows = grouped.transpose(0, 3, 1, 2, 4)
-        return np.ascontiguousarray(
-            rows.reshape(batch, cp * heads, padded_slots // cp, features)
-        )
+            cache = np.pad(
+                cache,
+                ((0, 0), (0, 0), (0, padded_slots - slots), (0, 0)),
+            )
+        if use_index_layout:
+            return index_cp1_to_cpn(cache, cp, block_size, padded_slots, features)
+        return attention_cp1_to_cpn(cache, cp, heads, padded_slots // cp, features)
 
     def apply(self, kv_shape: tuple, kv_type: Any, kv_size: int) -> tuple:
         """Attach the transform policy to one QPC binding descriptor."""
         return kv_shape, kv_type, kv_size, self
 
-    def native_shape(self, decode_shape: tuple, num_kv_heads: int) -> tuple:
-        if self.transform_category is None:
-            return tuple(decode_shape)
-        batch, _, slots, features = decode_shape
+    def native_shape(
+        self,
+        decode_shape: tuple,
+        num_kv_heads: int,
+        sliding_window: int | None = None,
+    ) -> tuple:
         if self.transform_category == "T1" and self.kv_kind in (
             KVCacheKind.FA,
             KVCacheKind.MSA,
             KVCacheKind.INDEX,
         ):
+            batch, _, slots, features = decode_shape
             heads = 1 if self.kv_kind == KVCacheKind.INDEX else num_kv_heads
             cp = self.TS // heads
             return (batch, heads, slots * cp, features)
-        if self.transform_category in ("T1", "T2"):
-            return (batch, self.TS * slots, features)
-        if self.transform_category == "T3":
+        if self.kv_kind in (
+            KVCacheKind.CSA0,
+            KVCacheKind.CSA1,
+            KVCacheKind.CSA2,
+            KVCacheKind.CSA3,
+            KVCacheKind.CSA4,
+            KVCacheKind.HCA0,
+            KVCacheKind.HCA1,
+            KVCacheKind.HCA2,
+            KVCacheKind.HCA3,
+            KVCacheKind.SWA,
+        ):
+            if len(decode_shape) == 4:
+                batch, _, slots, features = decode_shape
+            elif len(decode_shape) == 3:
+                batch, slots, features = decode_shape
+            else:
+                raise ValueError(f"Unexpected DeepSeek KV shape: {decode_shape}")
+            if self.transform_category == "T2" and sliding_window is not None:
+                slots = sliding_window
+            elif self.transform_category not in (None, "T3", "T4"):
+                raise ValueError(
+                    f"Unsupported KV transform {self.transform_category!r}"
+                )
             return (batch, slots, features)
+        if self.transform_category is None:
+            return tuple(decode_shape)
         raise ValueError(f"Unsupported KV transform {self.transform_category!r}")
 
     @staticmethod
@@ -122,7 +156,29 @@ class KVCacheInfo:
             cache = cache[:, 0]
         return np.repeat(cache[:, None], cp, axis=1)
 
-    def transform(self, cache: np.ndarray, decode_shape: tuple) -> np.ndarray:
+    @staticmethod
+    def _t4(cache: np.ndarray, cp: int, capacity: int) -> np.ndarray:
+        """Apply QEff's CP-interleaved slot order within one cache row."""
+        if cache.ndim == 4 and cache.shape[1] == 1:
+            cache = cache[:, 0]
+        batch, slots, features = cache.shape
+        if capacity % cp != 0 or slots > capacity:
+            raise ValueError(
+                f"T4 requires capacity divisible by CP and slots <= capacity; "
+                f"got capacity={capacity}, CP={cp}, slots={slots}"
+            )
+        logical_slots = np.arange(slots)
+        physical_slots = (logical_slots % cp) * (capacity // cp) + logical_slots // cp
+        result = np.zeros((batch, capacity, features), dtype=cache.dtype)
+        result[:, physical_slots, :] = cache
+        return result[:, None]
+
+    def transform(
+        self,
+        cache: np.ndarray,
+        decode_shape: tuple,
+        index_block_size: int = 1,
+    ) -> np.ndarray:
         if self.transform_category is None or cache.size == 0:
             return cache
         if cache.ndim == 4 and cache.shape[1] == decode_shape[1]:
@@ -131,11 +187,13 @@ class KVCacheInfo:
         if self.transform_category == "T1":
             if self.kv_kind in (KVCacheKind.FA, KVCacheKind.MSA):
                 cp = self.TS // cache.shape[1]
-            return self._t1(cache, cp)
+            return self._t1(cache, cp, index_block_size)
         if self.transform_category == "T2":
             return self._t2(cache, cp)
         if self.transform_category == "T3":
             return self._t3(cache, cp)
+        if self.transform_category == "T4":
+            return self._t4(cache, cp, decode_shape[2])
         raise ValueError(f"Unsupported KV transform {self.transform_category!r}")
 
 

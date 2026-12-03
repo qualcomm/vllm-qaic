@@ -51,7 +51,6 @@ from vllm.v1.sample.sampler import Sampler
 from vllm_qaic.platform import AIC_HW_VERSION_AI200
 from vllm_qaic.utils.qaic_utils import _clean_config, compute_max_decode_tokens
 
-from .m3_kv_layout import attention_cp1_to_cpn, index_cp1_to_cpn
 
 logger = init_logger(__name__)
 
@@ -150,6 +149,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             model_config.architectures or getattr(config, "architectures", None) or []
         )
         self.model_layer_types = getattr(config.get_text_config(), "layer_types", None)
+        self.sliding_window = getattr(config.get_text_config(), "sliding_window", None)
         self.native_kv_heads = model_config.get_total_num_kv_heads()
         self.vocab_size = config.get_text_config().vocab_size
         # `override_qaic_config["prefill_seq_len"]` defines the prefill chunk length.
@@ -180,7 +180,6 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             if sparse_attention_config
             else None
         )
-        self.native_kv_heads = model_config.get_total_num_kv_heads()
         self.decode_bsz = vllm_config.scheduler_config.max_num_seqs
         self.full_batch_size = vllm_config.scheduler_config.max_num_seqs
         self.prefill_bsz = 1
@@ -540,8 +539,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             stages=self.stages,
             cluster_id=cluster_id,
             use_async_scheduling=self.use_async_scheduling,
-            model_arch_hf=self.model_arch_hf,
-            model_layer_types=self.model_layer_types,
+            model_arch_hf=getattr(self, "model_arch_hf", None),
+            model_layer_types=getattr(self, "model_layer_types", None),
         )
 
         # ODS QPCs do not expose logits; use a dummy 3D shape for bookkeeping.
@@ -688,10 +687,14 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             return self.kv_cache_info
         native_info = []
         for kv_shape, kv_type, kv_size, info in self.kv_cache_info:
-            if info.transform_category is None:
+            if info.transform_category is None and not self.session._is_deepseek_v4:
                 native_info.append((kv_shape, kv_type, kv_size, info))
                 continue
-            native_shape = info.native_shape(kv_shape, self.native_kv_heads)
+            native_shape = info.native_shape(
+                kv_shape,
+                self.native_kv_heads,
+                sliding_window=self.sliding_window,
+            )
             native_size = int(np.prod(native_shape)) * np.dtype(kv_type).itemsize
             native_info.append((native_shape, kv_type, native_size, info))
         return native_info
@@ -733,55 +736,26 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     buf = kv_caches[bidx][buff_idx]
                     kv_kind = getattr(info, "kv_kind", info)
                     target_heads = kv_shape[1]
-                    if self.session._is_minimax_m3:
-                        if buf.size == 0 or target_heads == buf.shape[1]:
-                            continue
-                        resharded = True
-                        if kv_kind == KVCacheKind.INDEX:
+                    if getattr(info, "transform_category", None) is not None:
+                        if self.session._is_minimax_m3 and kv_kind == KVCacheKind.INDEX:
                             assert self.index_block_size is not None, (
                                 "index_block_size required for INDEX KV resharding"
                             )
-                            cp = target_heads // buf.shape[1]
-                            real_len = buf.shape[2]
-                            head_dim = buf.shape[-1]
-                            granularity = cp * self.index_block_size
-                            padded_len = -(-real_len // granularity) * granularity
-                            if padded_len > real_len:
-                                buf = np.pad(
-                                    buf,
-                                    [
-                                        (0, 0),
-                                        (0, 0),
-                                        (0, padded_len - real_len),
-                                        (0, 0),
-                                    ],
-                                )
-                            kv_caches[bidx][buff_idx] = index_cp1_to_cpn(
-                                buf, cp, self.index_block_size, padded_len, head_dim
-                            )
-                        elif kv_kind in (KVCacheKind.FA, KVCacheKind.MSA):
-                            cp = target_heads // buf.shape[1]
-                            real_len = buf.shape[2]
-                            head_dim = buf.shape[-1]
-                            padded_len = -(-real_len // cp) * cp
-                            if padded_len > real_len:
-                                buf = np.pad(
-                                    buf,
-                                    [
-                                        (0, 0),
-                                        (0, 0),
-                                        (0, padded_len - real_len),
-                                        (0, 0),
-                                    ],
-                                )
-                            kv_caches[bidx][buff_idx] = attention_cp1_to_cpn(
-                                buf, cp, buf.shape[1], padded_len // cp, head_dim
-                            )
-                    elif getattr(info, "transform_category", None) is not None:
-                        transformed = info.transform(buf, kv_shape)
-                        resharded = resharded or transformed.shape != buf.shape
+                            index_block_size = self.index_block_size
+                        else:
+                            index_block_size = 1
+                        transformed = info.transform(buf, kv_shape, index_block_size)
+                        resharded = (
+                            resharded
+                            or transformed.shape != buf.shape
+                            or info.transform_category == "T4"
+                        )
                         kv_caches[bidx][buff_idx] = transformed
-                    elif buf.size > 0 and target_heads != buf.shape[1]:
+                    elif (
+                        not self.session._is_deepseek_v4
+                        and buf.size > 0
+                        and target_heads != buf.shape[1]
+                    ):
                         assert buf.shape[1] == 1, (
                             f"MLA KV head expansion expects num_heads=1 in received "
                             f"buffer, got {buf.shape[1]} (shape={buf.shape})"
@@ -793,7 +767,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 # Update kv cache setDataWith
                 slicing_spec_handle = None
                 if resharded:
-                    # Build a slicing spec from each buffer's actual post-transform shape.
+                    # Rebuild the spec from each buffer's transformed shape.
                     buf_dict = dict(
                         zip(
                             [name for name, _ in self.session.decode_buff_map],
@@ -913,6 +887,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             # create chunk inputs
             chunk_inputs = dict()
             batch_index = batch_indices[index]
+            # Keep the batch index as pipeline metadata even when the QPC does
+            # not expose a batch_index input binding; np_run_pipeline uses it
+            # to slice retained-state outputs for the handoff.
             chunk_inputs["batch_index"] = batch_indices[index : index + 1].reshape(1, 1)
             if lora_ids is not None:
                 chunk_inputs["lora_ids"] = lora_ids
