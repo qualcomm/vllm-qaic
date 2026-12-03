@@ -35,7 +35,9 @@ def runner_config():
             speculative_config.uses_dynamic_speculative_decoding.return_value = False
         kv_transfer_config = None
         if role is not None:
-            kv_transfer_config = SimpleNamespace(kv_role=role)
+            kv_transfer_config = SimpleNamespace(
+                kv_role=role, kv_connector="QaicConnector"
+            )
         return SimpleNamespace(
             speculative_config=speculative_config,
             kv_transfer_config=kv_transfer_config,
@@ -446,6 +448,7 @@ def test_decode_batch_input_helper_builds_static_shapes(lora_mode):
 
 def test_decode_ks_from_session_uses_decode_shapes():
     runner = SimpleNamespace(
+        is_dflash_target=False,
         session=SimpleNamespace(
             binding_index_map={"input_ids": 0},
             allowed_shapes=[[(0, (1, 1))], [(0, (1, 4))], [(0, (1, 128))]],
@@ -459,6 +462,7 @@ def test_decode_ks_from_session_uses_decode_shapes():
 
 def test_decode_ks_from_session_falls_back_when_shapes_are_unavailable():
     runner = SimpleNamespace(
+        is_dflash_target=False,
         session=SimpleNamespace(binding_index_map={}, allowed_shapes=[]),
         prefill_seq_len=128,
         decode_ks=[3],
@@ -663,6 +667,7 @@ def test_disagg_compile_preserves_explicit_qaic_replication_config(
     assert compiled.qaic_config == {
         "replicate_kv_heads": False,
         "num_replicate_kv_heads": 2,
+        "blocking_mode": "",
     }
 
 
@@ -752,8 +757,9 @@ def test_disagg_compile_forwards_nested_qaic_config_to_qeff(
     ):
         compiled = qaic_model_loader._get_qaic_compile_config(config, "default")
 
-    assert compiled.qaic_config == user_qaic_config
-    assert compiled.cfg["qaic_config"] == user_qaic_config
+    expected = {**user_qaic_config, "blocking_mode": ""}
+    assert compiled.qaic_config == expected
+    assert compiled.cfg["qaic_config"] == expected
     assert config.additional_config["override_qaic_config"] == override
 
 
