@@ -385,8 +385,13 @@ class QaicConnector(KVConnectorBase_V1):
         self.kv_rank = vllm_config.kv_transfer_config.kv_rank
         self.kv_port = vllm_config.kv_transfer_config.kv_port
         self.is_producer = self.kv_role == "kv_producer"
+        spec = vllm_config.speculative_config
+        # DFlash masks the final token in the target pipeline, retaining the
+        # full prompt layout for its hidden-state handoff. Do not drop it twice.
         self.truncate_prefill_prompt = (
-            self.is_producer and vllm_config.model_config.is_hybrid
+            self.is_producer
+            and vllm_config.model_config.is_hybrid
+            and not (spec is not None and spec.use_dflash())
         )
         self.mem_bank = QaicKVCacheBank()
         self.shm_tracker: Queue = Queue()

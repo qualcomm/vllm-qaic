@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from vllm.config import CompilationMode
 
+from vllm_qaic.distributed.kv_transfer.kv_connector.v1 import qaic_connector
 from vllm_qaic.model_loader.qaic import QaicCausalLM
 from vllm_qaic.model_loader.qaic import QaicCompilationComplete
 from vllm_qaic.model_loader.qaic_session_np import QAICInferenceSession, aicapi
@@ -26,6 +27,66 @@ from vllm_qaic.platform import QaicPlatform
 from vllm_qaic.spec_decode.dflash_draft_model import QaicDFlashProposer
 from vllm_qaic.utils.qaic_utils import KVCacheKind
 from vllm_qaic.worker.model_runner import QaicModelRunnerAoT
+
+
+@pytest.fixture
+def connector_factory(monkeypatch):
+    monkeypatch.setattr(
+        qaic_connector.KVConnectorBase_V1, "__init__", lambda *a, **k: None
+    )
+    monkeypatch.setattr(qaic_connector.zmq, "Context", Mock())
+    monkeypatch.setattr(qaic_connector, "make_zmq_socket", Mock())
+    monkeypatch.setattr(qaic_connector.signal, "signal", Mock())
+    monkeypatch.setattr(qaic_connector.atexit, "register", Mock())
+
+    def make(method="dflash", hybrid=True, producer=True):
+        config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_role="kv_producer" if producer else "kv_consumer",
+                kv_rank=0,
+                kv_port=12345,
+                kv_ip="127.0.0.1",
+            ),
+            model_config=SimpleNamespace(is_hybrid=hybrid),
+            speculative_config=(
+                SimpleNamespace(use_dflash=lambda: method == "dflash")
+                if method is not None
+                else None
+            ),
+            scheduler_config=SimpleNamespace(max_num_seqs=1, async_scheduling=False),
+        )
+        return qaic_connector.QaicConnector(
+            config, qaic_connector.KVConnectorRole.SCHEDULER
+        )
+
+    return make
+
+
+@pytest.mark.parametrize("method", [None, "ngram", "draft_model", "dflash"])
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("producer", [False, True])
+def test_connector_truncation_preserves_dflash_pipeline_contract(
+    connector_factory, method, hybrid, producer
+):
+    connector = connector_factory(method, hybrid, producer)
+    request = SimpleNamespace(
+        prompt_token_ids=list(range(5)),
+        _all_token_ids=list(range(5)),
+        num_prompt_tokens=5,
+        max_tokens=1,
+        kv_transfer_params={},
+    )
+    assert connector.get_num_new_matched_tokens(request, 0) == (
+        0 if producer else 4,
+        False,
+    )
+    expected_length = 4 if producer and hybrid and method != "dflash" else 5
+    assert request.num_prompt_tokens == expected_length
+    assert request.prompt_token_ids == list(range(expected_length))
+    assert request._all_token_ids == list(range(expected_length))
+    assert connector._handoff_token_ids(request) == list(range(5))
+    connector.get_num_new_matched_tokens(request, 0)
+    assert request.num_prompt_tokens == expected_length
 
 
 @pytest.fixture
@@ -89,8 +150,20 @@ def pipeline():
 
 
 @pytest.mark.parametrize("length", [1, 4, 5, 10, 17])
-def test_hybrid_pipeline_leaves_final_token_for_consumer(pipeline, length):
+def test_hybrid_pipeline_leaves_final_token_for_consumer(
+    pipeline, connector_factory, length
+):
     model, handoffs, pending, available = pipeline
+    connector = connector_factory()
+    request = SimpleNamespace(
+        prompt_token_ids=list(range(length)),
+        _all_token_ids=list(range(length)),
+        num_prompt_tokens=length,
+        max_tokens=1,
+        kv_transfer_params={},
+    )
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    scheduled_length = request.num_prompt_tokens
     model.uses_mrope = True
     model.dflash_hybrid = True
     model.pad = np.full((4, 4), -1, dtype=np.int64)
@@ -98,15 +171,15 @@ def test_hybrid_pipeline_leaves_final_token_for_consumer(pipeline, length):
     state = np.ones((1, 2, 3, 4), dtype=np.float32)
     QaicCausalLM._run_pipeline_prefill(
         model,
-        np.arange(length),
-        np.tile(np.arange(length), (4, 1)),
+        np.array(request.prompt_token_ids),
+        np.tile(np.arange(scheduled_length), (4, 1)),
         np.array([0]),
-        np.array([length]),
+        np.array([scheduled_length]),
         Queue(),
         [[state, features]],
         [False],
         logits=np.empty((1, 1, 2)),
-        num_prompt_tokens_prefill=np.array([length]),
+        num_prompt_tokens_prefill=np.array([scheduled_length]),
     )
     np.testing.assert_array_equal(features[0, 0, :-1, 0], np.arange(length - 1))
     assert np.all(features[0, 0, -1] == 0)
