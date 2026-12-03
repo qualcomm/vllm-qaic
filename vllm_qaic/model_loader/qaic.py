@@ -26,6 +26,7 @@ from transformers import PretrainedConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm_qaic.logger import init_logger
+from vllm_qaic.utils.qaic_utils import KVCacheKind
 from vllm.model_executor.layers.pooler.common import ClassifierFn
 from vllm.model_executor.layers.pooler.seqwise import (
     SequencePoolingFn,
@@ -43,7 +44,7 @@ from vllm.model_executor.models.interfaces import SupportsLoRA
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 from vllm.utils.math_utils import cdiv
-from vllm.v1.outputs import SamplerOutput
+from vllm.v1.outputs import LogprobsTensors, SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
@@ -51,10 +52,11 @@ from vllm_qaic.platform import AIC_HW_VERSION_AI200
 from vllm_qaic.utils.qaic_utils import (
     DFLASH_MODEL_TYPES,
     DFLASH_VLM_MODEL_TYPES,
-    KVCacheKind,
     _clean_config,
     compute_max_decode_tokens,
 )
+
+from .m3_kv_layout import attention_cp1_to_cpn, index_cp1_to_cpn
 
 logger = init_logger(__name__)
 
@@ -170,12 +172,33 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             )
 
         self.ctx_len = model_config.max_model_len
+        sparse_attention_config = getattr(
+            model_config.hf_text_config, "sparse_attention_config", None
+        )
+        self.index_block_size = (
+            sparse_attention_config.get("sparse_block_size")
+            if sparse_attention_config
+            else None
+        )
+        self.native_kv_heads = model_config.get_total_num_kv_heads()
         self.decode_bsz = vllm_config.scheduler_config.max_num_seqs
         self.full_batch_size = vllm_config.scheduler_config.max_num_seqs
         self.prefill_bsz = 1
         self.lora_mode = bool(vllm_config.lora_config)
         self.last_decode = False
         self.num_spec_tokens = 0
+        # Keep borrowed [1, vocab] penalty rows alive until decode completes.
+        self._ods_handoff_buffers: list[np.ndarray] = []
+        self.include_sampler = override_qaic_config.get("aic_include_sampler", False)
+        self.return_pdfs = bool(
+            self.include_sampler and override_qaic_config.get("aic_return_pdfs", False)
+        )
+        if self.include_sampler:
+            # Clamp QEff sampler top-k capacity to the model vocabulary size.
+            self.max_top_k_ids = min(
+                int(override_qaic_config.get("max_top_k_ids", 512)),
+                self.vocab_size,
+            )
         if vllm_config.speculative_config:
             self.num_spec_tokens = vllm_config.speculative_config.num_speculative_tokens
         self.max_decode_tokens = compute_max_decode_tokens(
@@ -262,7 +285,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         batch_indices: np.ndarray,
         is_prompt: bool,
         lora_ids: np.ndarray | None = None,
-        sampling_params: dict[str, list[float] | list[int]] | None = None,
+        sampling_params: dict[str, np.ndarray] | None = None,
         kv_caches: list[list[np.ndarray]] | None = None,
         callback: Callable | None = None,
         mm_kwargs_list: list[dict] | None = None,
@@ -274,6 +297,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         num_prompt_tokens_prefill: np.ndarray | None = None,
         tlm_prefill_hidden_chunks: list[np.ndarray] | None = None,
         dflash_decode_hidden_buf: np.ndarray | None = None,
+        prefill_output_offset: int = 0,  # First prefill row after decode rows.
+        penalty_token_ids: list[tuple[list[int], list[int]]] | None = None,
     ) -> Queue | None:
         if is_prompt and getattr(self, "dflash_hybrid", False):
             # A new prompt must not inherit a pending prefix from a reused cache slot.
@@ -305,7 +330,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 )
                 return pending_prefill_exec_queue
             else:
-                self._kv_handoff(batch_indices, kv_caches)
+                self._kv_handoff(batch_indices, kv_caches, penalty_token_ids)
         else:
             with lock:  # TODO: Re-evaluate if needed for MultiProcExecutor
                 if is_prompt:
@@ -320,8 +345,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         lora_ids,
                         mm_kwargs_list,
                         tlm_prefill_hidden_chunks,
-                        block_table,
-                        slot_id,
+                        sampling_params=sampling_params,
+                        prefill_output_offset=prefill_output_offset,
+                        block_table=block_table,
+                        slot_id=slot_id,
                     )
                     return pending_prefill_exec_queue
                 else:
@@ -331,8 +358,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         batch_indices,
                         logits,
                         lora_ids,
-                        block_table,
-                        slot_id,
+                        sampling_params=sampling_params,
+                        block_table=block_table,
+                        slot_id=slot_id,
                         callback=callback,
                         dflash_decode_hidden_buf=dflash_decode_hidden_buf,
                     )
@@ -356,7 +384,49 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         self,
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
+        next_token: dict[str, Any] | None = None,
     ) -> SamplerOutput | None:
+        if self.include_sampler:
+            # ODS callers always pass the output dict when include_sampler is set.
+            ods_outputs = cast(dict[str, Any], next_token)
+            tokens = ods_outputs["next_tokens"]
+            # Retain ordered chunk buffers; the final chunk wins for each row.
+            for row, source in ods_outputs.pop("_prefill_sources", []):
+                tokens[row, : source.shape[1], :] = source
+
+            if self.return_pdfs:
+                probs = ods_outputs["probs"]
+                for row, source in ods_outputs.pop("_prefill_probs_sources", []):
+                    probs[row, : source.shape[1], :] = source
+            else:
+                probs = None
+            tokens_tensor = torch.as_tensor(tokens[:, :, 0], dtype=torch.int64)
+            logprobs_tensors = None
+            if sampling_metadata.max_num_logprobs is not None and probs is not None:
+                probs_tensor = torch.as_tensor(
+                    probs[: logits.shape[0]], dtype=torch.float32
+                ).reshape(-1, probs.shape[-1])
+                raw_logprobs = torch.log(probs_tensor)
+                if sampling_metadata.max_num_logprobs == -1:
+                    logprobs_tensors = LogprobsTensors(
+                        torch.empty(0), raw_logprobs, torch.empty(0)
+                    )
+                else:
+                    logprobs_tensors = self.sampler.gather_logprobs(
+                        raw_logprobs,
+                        sampling_metadata.max_num_logprobs,
+                        token_ids=tokens_tensor[: logits.shape[0]].reshape(-1),
+                    )
+            elif sampling_metadata.max_num_logprobs is not None:
+                logger.warning_once(
+                    "Logprobs with on-device sampling need aic_return_pdfs=true; "
+                    "requests that ask for them get none."
+                )
+            return SamplerOutput(
+                tokens_tensor[: logits.shape[0]],
+                logprobs_tensors,
+            )
+
         next_tokens = self.sampler(logits, sampling_metadata)
         return next_tokens
 
@@ -383,7 +453,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         comp_ctx_lengths_decode.sort()
         if comp_ctx_lengths_prefill or comp_ctx_lengths_decode:
             self.list_of_comp_ctx_lengths = {
-                comp_ctx_len: np.empty(comp_ctx_len, dtype=np.int64)
+                comp_ctx_len: np.empty(comp_ctx_len, dtype=np.int64)  # nosemgrep
                 for comp_ctx_len in comp_ctx_lengths_prefill + comp_ctx_lengths_decode
             }
         return comp_ctx_lengths_prefill or None, comp_ctx_lengths_decode or None
@@ -482,12 +552,17 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             stages=self.stages,
             cluster_id=cluster_id,
             use_async_scheduling=self.use_async_scheduling,
+            model_arch_hf=getattr(self.config, "architectures", None),
         )
-        self.logits_ndim = self.session.get_logits_ndim()
+
+        # ODS QPCs do not expose logits; use a dummy 3D shape for bookkeeping.
+        self.logits_ndim = 3 if self.include_sampler else self.session.get_logits_ndim()
         # Resolve the logits output dtype directly from the QPC binding so the
         # host-side logits buffers match exactly (e.g. float16 for mxfp6/mxint8
         # models, float32 for full-precision ones). Falls back to float32.
-        _logits_info = self.get_io_shape_and_dtype("logits", is_input=False)
+        _logits_info = None
+        if not self.include_sampler:
+            _logits_info = self.get_io_shape_and_dtype("logits", is_input=False)
         self.logits_dtype = (
             np.dtype(_logits_info[1]) if _logits_info is not None else np.float32
         )
@@ -536,6 +611,20 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 # paradigm, so remaining configs do not apply.
                 return
         self.prefill_num_logits_buffer = None
+        if self.include_sampler:
+            # Shared outputs for decode and completed non-disagg prefill rows.
+            self.decode_next_tokens: dict[str, np.ndarray] | None = {
+                "next_tokens": np.zeros(  # nosemgrep
+                    (self.decode_bsz, 1, 1), dtype=np.int64
+                )
+            }
+            if self.return_pdfs:
+                self.decode_next_tokens["probs"] = np.zeros(  # nosemgrep
+                    (self.decode_bsz, 1, self.vocab_size),
+                    dtype=np.float32,
+                )
+        else:
+            self.decode_next_tokens = None
         self.prefill_logits = dict(
             logits=np.empty(
                 (self.prefill_bsz, 1, self.vocab_size), dtype=self.logits_dtype
@@ -638,6 +727,16 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             raise ValueError("Target hidden states require a fixed feature width.")
         return shapes[0][-1]
 
+    @property
+    def native_kv_cache_info(self) -> list[tuple]:
+        native_info = []
+        for kv_shape, kv_type, kv_size, kv_kind in self.kv_cache_info:
+            if kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
+                heads = 1 if kv_kind == KVCacheKind.INDEX else self.native_kv_heads
+                kv_shape = (kv_shape[0], heads, self.ctx_len) + tuple(kv_shape[3:])
+            native_info.append((kv_shape, kv_type, kv_size, kv_kind))
+        return native_info
+
     def get_io_shape_and_dtype(
         self, buffer_name: str, is_input: bool = True
     ) -> tuple[list, np.dtype, int] | None:
@@ -658,8 +757,12 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         self,
         batch_indices: list[int],
         kv_caches: list[list[np.ndarray]],
+        penalty_token_ids: list[tuple[list[int], list[int]]] | None = None,
     ):
-        for _, bidx in enumerate(batch_indices):
+        decode_index = self.decode_execObj_idx
+        if self.include_sampler:
+            self._ods_handoff_buffers.clear()
+        for row, bidx in enumerate(batch_indices):
             if kv_caches[bidx] is not None and len(kv_caches[bidx]) > 0:
                 # Prompt features travel with KV but are not target-device KV bindings.
                 target_kv = (
@@ -668,15 +771,71 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 assert len(self.kv_cache_info) == len(target_kv), (
                     "KV buffer count mismatch"
                 )
+                resharded = False
                 for buff_idx in range(len(target_kv)):
                     buf = target_kv[buff_idx]
+                    kv_kind = self.kv_cache_info[buff_idx][3]
                     target_heads = self.kv_cache_info[buff_idx][0][1]
-                    # broadcast MLA buffers across num heads (zero-copy)
-                    if (
-                        self.kv_cache_info[buff_idx][3] == KVCacheKind.FA
+                    # reshard the CP=1 prefill KV into the
+                    # decode QPC's CP=cp layout (cp derived from the
+                    # head-axis ratio). Only validated for MiniMax M3.
+                    if self.session._is_minimax_m3:
+                        if buf.size == 0 or target_heads == buf.shape[1]:
+                            continue
+                        resharded = True
+                        if kv_kind == KVCacheKind.INDEX:
+                            assert self.index_block_size is not None, (
+                                "index_block_size required for INDEX KV resharding"
+                            )
+                            cp = target_heads // buf.shape[1]
+                            real_len = buf.shape[2]
+                            head_dim = buf.shape[-1]
+                            granularity = cp * self.index_block_size
+                            # CP=1 -> CP=cp reshard requires an exact multiple to
+                            # split evenly across cp decode workers, and into
+                            # whole index_block_size blocks.
+                            padded_len = -(-real_len // granularity) * granularity
+                            if padded_len > real_len:
+                                buf = np.pad(
+                                    buf,
+                                    [
+                                        (0, 0),
+                                        (0, 0),
+                                        (0, padded_len - real_len),
+                                        (0, 0),
+                                    ],
+                                )
+                            target_kv[buff_idx] = index_cp1_to_cpn(
+                                buf, cp, self.index_block_size, padded_len, head_dim
+                            )
+                        elif kv_kind in (KVCacheKind.FA, KVCacheKind.MSA):
+                            cp = target_heads // buf.shape[1]
+                            real_len = buf.shape[2]
+                            head_dim = buf.shape[-1]
+                            granularity = cp
+                            # CP=1 -> CP=cp reshard requires an exact multiple to
+                            # split evenly across cp decode workers.
+                            padded_len = -(-real_len // granularity) * granularity
+                            if padded_len > real_len:
+                                buf = np.pad(
+                                    buf,
+                                    [
+                                        (0, 0),
+                                        (0, 0),
+                                        (0, padded_len - real_len),
+                                        (0, 0),
+                                    ],
+                                )
+                            kv_heads = buf.shape[1]
+                            target_kv[buff_idx] = attention_cp1_to_cpn(
+                                buf, cp, kv_heads, padded_len // cp, head_dim
+                            )
+                    elif (
+                        kv_kind == KVCacheKind.FA
                         and buf.size > 0
                         and target_heads != buf.shape[1]
                     ):
+                        # broadcast MLA buffers across num heads (zero-copy)
                         assert buf.shape[1] == 1, (
                             f"MLA KV head expansion expects num_heads=1 in received "
                             f"buffer, got {buf.shape[1]} (shape={buf.shape})"
@@ -686,12 +845,54 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         )
 
                 # Update kv cache setDataWith
+                slicing_spec_handle = None
+                if resharded:
+                    # build a spec from each buffer's own real post-handoff shape/name
+                    buf_dict = dict(
+                        zip(
+                            [name for name, _ in self.session.decode_buff_map],
+                            target_kv,
+                            strict=True,
+                        )
+                    )
+                    slicing_spec_handle = (
+                        self.session.build_slicing_spec_handle_from_buffers(buf_dict)
+                    )
                 _ = self.session.set_data_for_kv_handoff(
                     target_kv,
                     [("batch_index", bidx), ("ctx_start", 0)],
                     self.session.decode_buff_map,
                     self.decode_execObj_idx or 0,
+                    slicing_spec_handle=slicing_spec_handle,
                 )
+            if self.include_sampler and penalty_token_ids is not None:
+                # Rebuild this consumer slot's [full_batch_size, vocab] history:
+                # repetition includes prompt IDs; presence includes outputs only.
+                prompt_ids, output_ids = penalty_token_ids[row]
+                for name, token_ids in (
+                    ("past_repetition_penalty_buffer", prompt_ids + output_ids),
+                    ("past_presence_penalty_buffer", output_ids),
+                ):
+                    info = self.get_io_shape_and_dtype(name)
+                    if info is None:
+                        raise ValueError(f"ODS decode QPC is missing {name}.")
+                    dims, dtype, _ = info
+                    if len(dims) != 2 or not 0 <= bidx < dims[0]:
+                        raise ValueError(f"Invalid ODS penalty slot {bidx} for {name}.")
+                    if any(t < 0 or t >= dims[1] for t in token_ids):
+                        raise ValueError(
+                            "ODS penalty history contains an invalid token ID."
+                        )
+                    buffer = np.zeros((1, dims[1]), dtype=dtype)  # nosemgrep
+                    buffer[0, token_ids] = 1
+                    # setDataWithSlices borrows these buffers until decode completes.
+                    self._ods_handoff_buffers.append(buffer)
+                    self.session.set_data_for_repetition_penalty(
+                        [buffer],
+                        [("batch_index", int(bidx))],
+                        decode_index,
+                        buffer_name=name,
+                    )
         return
 
     def _run_pipeline_prefill(
@@ -946,10 +1147,12 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         batch_indices: np.ndarray,
         prefill_cum_sum: np.ndarray,
         pending_exec_queue: Queue,
-        logits: np.ndarray,
+        logits: np.ndarray | None,
         lora_ids: np.ndarray | None = None,
         mm_kwargs_list: list[dict] | None = None,
         tlm_prefill_hidden_chunks: list[np.ndarray] | None = None,
+        sampling_params: dict[str, np.ndarray] | None = None,
+        prefill_output_offset: int = 0,
         block_table: np.ndarray | None = None,
         slot_id: np.ndarray | None = None,
     ) -> np.ndarray:
@@ -998,6 +1201,21 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 chunk_inputs["lora_ids"] = lora_index
             if mm_kwargs_list and (mm_kwargs := mm_kwargs_list[i]):
                 chunk_inputs.update(mm_kwargs)
+            if self.include_sampler:
+                chunk_inputs.update(cast(dict[str, np.ndarray], sampling_params))
+                # Prefill handles one request per call; select its sampler row.
+                for key in (
+                    "temperatures",
+                    "top_ks",
+                    "top_ps",
+                    "min_ps",
+                    "repetition_penalties",
+                    "presence_penalties",
+                ):
+                    chunk_inputs[key] = chunk_inputs[key][i : i + 1]
+                chunk_inputs["random_numbers"] = chunk_inputs["random_numbers"][
+                    i : i + 1
+                ]
             if block_table is not None and slot_id is not None:
                 chunk_inputs["block_table"] = block_table[i : i + 1].reshape(
                     1, self.num_gpu_blocks_per_batch
@@ -1013,7 +1231,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             # chunk the request
             n_chunks: int = iids.shape[-1] // self.prefill_seq_len
 
-            if logits is not None:
+            if logits is not None and not self.include_sampler:
                 chunk_inputs["logits"] = logits[i : i + 1]
 
             prefill_ccl_id = 0
@@ -1023,6 +1241,20 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 chunk_inputs["input_ids"] = iids[lower_idx:upper_idx].reshape(
                     1, self.prefill_seq_len
                 )
+                if self.include_sampler:
+                    next_tokens = np.zeros(  # nosemgrep
+                        (self.prefill_bsz, 1, 1), dtype=np.int64
+                    )
+                    chunk_inputs["next_tokens"] = next_tokens
+                    if self.return_pdfs:
+                        probs = np.zeros(  # nosemgrep
+                            (self.prefill_bsz, 1, self.vocab_size),
+                            dtype=np.float32,
+                        )
+                        chunk_inputs["probs"] = probs
+                    chunk_inputs["last_accepted_output_tokens"] = chunk_inputs[
+                        "input_ids"
+                    ]
                 # Reconstruct mm_token_type_ids from input_ids: positions where
                 # input_ids == image_token_id get value 1, all others get 0.
                 # This tells the decoder which tokens are image embeddings.
@@ -1094,7 +1326,36 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                             chunk_inputs["image_idx_output"],
                             chunk_inputs["image_idx"],
                         )
+                    if self.include_sampler and self.decode_next_tokens is not None:
+                        # Merge after completion so decode cannot overwrite prefill.
+                        self.decode_next_tokens.setdefault(
+                            "_prefill_sources", []
+                        ).append(
+                            (
+                                prefill_output_offset + i,
+                                chunk_inputs["next_tokens"],
+                            )
+                        )
+                        if self.return_pdfs:
+                            self.decode_next_tokens.setdefault(
+                                "_prefill_probs_sources", []
+                            ).append(
+                                (
+                                    prefill_output_offset + i,
+                                    chunk_inputs["probs"],
+                                )
+                            )
                 else:
+                    if self.include_sampler and self.decode_next_tokens is not None:
+                        self.decode_next_tokens.setdefault(
+                            "_prefill_sources", []
+                        ).append(
+                            (prefill_output_offset + i, chunk_inputs["next_tokens"])
+                        )
+                        if self.return_pdfs:
+                            self.decode_next_tokens.setdefault(
+                                "_prefill_probs_sources", []
+                            ).append((prefill_output_offset + i, chunk_inputs["probs"]))
                     time.sleep(0.01)
                     pending_exec_queue.put(exec_obj_idx)
 
@@ -1117,8 +1378,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         input_ids: np.ndarray,
         positions: np.ndarray,
         batch_indices: np.ndarray,
-        logits: np.ndarray,
+        logits: np.ndarray | None,
         lora_ids: np.ndarray | None = None,
+        sampling_params: dict[str, np.ndarray] | None = None,
         block_table: np.ndarray | None = None,
         slot_id: np.ndarray | None = None,
         callback: Callable | None = None,
@@ -1154,7 +1416,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             decode_positions[:num_decodes, prefix_len:] = positions.reshape(
                 num_decodes, mdt
             )
-        batch_inputs["logits"] = logits
+        if logits is not None and not self.include_sampler:
+            batch_inputs["logits"] = logits
         # DFlash: capture TLM decode hidden states for the DLM.
         hidden_buf = self._dflash_decode_hidden if hybrid else dflash_decode_hidden_buf
         if hidden_buf is not None:
@@ -1185,6 +1448,16 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             and "num_logits_to_keep" in self.session.input_names
         ):
             batch_inputs.update(self.decode_num_logits_buffer_by_k[current_k])
+        if self.include_sampler:
+            ods_params = cast(dict[str, np.ndarray], sampling_params)
+            ods_outputs = cast(dict[str, np.ndarray], self.decode_next_tokens)
+            batch_inputs.update(ods_params)
+            batch_inputs["next_tokens"] = ods_outputs["next_tokens"]
+            if self.return_pdfs:
+                batch_inputs["probs"] = ods_outputs["probs"]
+            batch_inputs["last_accepted_output_tokens"] = ods_params.get(
+                "last_accepted_output_tokens", batch_inputs["input_ids"]
+            )
 
         if self.comp_ctx_lengths_decode is not None:
             assert self.list_of_comp_ctx_lengths is not None
@@ -1875,6 +2148,9 @@ def load_qaic_model(
                 qaic_compile_config.cfg.pop("prefill_only", None)
 
             if vllm_config.lora_config:
+                qaic_max_adapters = int(
+                    os.environ.get("VLLM_QAIC_LORA_MAX_ID_SUPPORTED", 128)
+                )
                 logger.info(
                     "Transforming and compiling lora model using QEfficient library"
                 )
@@ -1987,6 +2263,16 @@ def load_qaic_model(
         model.disagg_serving_en = False
         return model.eval()
 
+    if qaic_compile_config.include_sampler is not None:
+        model.include_sampler = bool(qaic_compile_config.include_sampler)
+        model.return_pdfs = bool(
+            model.include_sampler and qaic_compile_config.return_pdfs
+        )
+        if qaic_compile_config.max_top_k_ids is not None:
+            model.max_top_k_ids = min(
+                int(qaic_compile_config.max_top_k_ids),
+                model.vocab_size,
+            )
     # Load the weights from the cached or downloaded files.
     # model_config.qpc in None
     model.load_model(
@@ -2342,6 +2628,7 @@ def _get_qaic_compile_config(
         and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
     )
     prefill_only = None
+    kv_role = None
     # prefill_only options
     if vllm_config.kv_transfer_config:
         kv_role = vllm_config.kv_transfer_config.kv_role

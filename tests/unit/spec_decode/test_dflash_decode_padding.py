@@ -130,6 +130,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         lora_config=None,
         vllm_config=None,
         kv_cache_info=None,
+        native_kv_cache_info=None,
         kv_caches=[
             [None, np.zeros((1, 1, 10, 8), dtype=np.float32)]
             for _ in range(num_reqs + 1)
@@ -148,6 +149,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
             build_prefill_pending=lambda *args: None, queue_prefill=Mock()
         ),
         model=RecordingModel(
+            include_sampler=False,
             session=SimpleNamespace(input_names=[]),
             is_vision_encoder=False,
             vocab_size=32,

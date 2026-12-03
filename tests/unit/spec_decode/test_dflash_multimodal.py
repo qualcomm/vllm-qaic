@@ -172,6 +172,7 @@ def _vlm_model(model_type="qwen3_vl", missing_phase=None, batch_size=1):
     }
     inputs = {}
     model = SimpleNamespace(
+        include_sampler=False,
         config=SimpleNamespace(
             model_type=model_type,
             text_config=SimpleNamespace(layer_types=[], sliding_window=1024),
@@ -481,6 +482,7 @@ def test_concatenated_decode_commits_prefix_and_returns_suffix(
     accepted, valid_tokens, slot, capture_hidden, has_num_logits_input
 ):
     model = QaicMultiModal.__new__(QaicMultiModal)
+    model.include_sampler = False
     model.dflash_hybrid = True
     model.num_spec_tokens = 15
     model.max_decode_tokens = 16
@@ -579,6 +581,7 @@ def test_shared_decode_without_hybrid(
 ):
     model_cls = QaicMultiModal if mrope else QaicCausalLM
     model = model_cls.__new__(model_cls)
+    model.include_sampler = False
     if mrope:
         model.dflash_hybrid = False
     model.active_k = k
