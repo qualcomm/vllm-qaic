@@ -113,6 +113,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         lora_config=None,
         vllm_config=None,
         kv_cache_info=None,
+        native_kv_cache_info=None,
         kv_caches=None,
         maybe_get_kv_connector_output=lambda *args, **kwargs: nullcontext(None),
         create_logits_np=lambda n, vocab, width=1: np.zeros(
@@ -123,6 +124,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         _dflash_hidden_dtype=np.float32,
         drafter=SimpleNamespace(build_prefill_pending=lambda *args: None),
         model=RecordingModel(
+            include_sampler=False,
             session=SimpleNamespace(input_names=[]),
             is_vision_encoder=False,
             vocab_size=32,

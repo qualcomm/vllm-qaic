@@ -50,6 +50,7 @@ def test_prefill_image_counter_reuses_storage_and_preserves_request(
 
     model = SimpleNamespace(
         prefill_seq_len=4,
+        include_sampler=False,
         uses_mrope=False,
         pad=np.full(4, -1, dtype=np.int64),
         config=SimpleNamespace(model_type="qwen3_5"),

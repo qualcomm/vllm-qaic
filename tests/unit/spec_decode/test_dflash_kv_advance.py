@@ -653,6 +653,7 @@ def test_runner_context_gate_reserves_dflash_bonus_slot(method, seq_len):
             None,
             None,
             None,
+            None,
         ),
         _sample=lambda *args: None,
         input_batch=SimpleNamespace(
@@ -664,7 +665,7 @@ def test_runner_context_gate_reserves_dflash_bonus_slot(method, seq_len):
         num_spec_tokens=15,
         effective_drafter_max_model_len=4096,
         _bookkeeping_sync=lambda *args: (0, None, None, [[7]], {}, ["r"], {"r": 0}, []),
-        model=SimpleNamespace(),
+        model=SimpleNamespace(include_sampler=False),
         batch_indices=np.array([0]),
         _tlm_hidden_buf=None,
         drafter=SimpleNamespace(

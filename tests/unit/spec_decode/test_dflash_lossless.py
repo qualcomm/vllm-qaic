@@ -176,6 +176,7 @@ def test_qwen35_long_greedy_matches_vanilla(moe, with_image, generation_len, see
         image_idx, cache = prefill[2], prefill[4]
 
     model = QaicMultiModal.__new__(QaicMultiModal)
+    model.include_sampler = False
     model.dflash_hybrid = True
     model.num_spec_tokens = model.active_k = BLOCK - 1
     model.max_decode_tokens = BLOCK
