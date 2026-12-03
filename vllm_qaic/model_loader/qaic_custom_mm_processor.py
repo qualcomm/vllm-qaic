@@ -88,6 +88,7 @@ from vllm.multimodal.processing.processor import (
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
+    cached_encode,
 )
 
 logger = init_logger(__name__)
@@ -212,7 +213,7 @@ class QaicGemma3MultiModalProcessor(Gemma3MultiModalProcessor):
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> Sequence[PromptUpdate]:
         processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
-        image_token = processor.boi_token
+        boi_token_id = processor.tokenizer.get_vocab()[processor.boi_token]
 
         def get_replacement_gemma3(item_idx: int):
             boi_token = processor.boi_token
@@ -222,13 +223,16 @@ class QaicGemma3MultiModalProcessor(Gemma3MultiModalProcessor):
             tokenizer = processor.tokenizer
             vocab = tokenizer.get_vocab()
             image_token_id = vocab[tokenizer.image_token]
+            repl_full_ids = cached_encode(
+                tokenizer, repl_full, add_special_tokens=False
+            )
 
-            return PromptUpdateDetails.select_token_id(repl_full, image_token_id)
+            return PromptUpdateDetails.select_token_id(repl_full_ids, image_token_id)
 
         return [
             PromptReplacement(
                 modality="image",
-                target=image_token,
+                target=[boi_token_id],
                 replacement=get_replacement_gemma3,
             )
         ]
@@ -260,8 +264,6 @@ class QaicGemma4MultiModalProcessor(Gemma4MultiModalProcessor):
         if "image" in mm_items:
             # Target image_token (<|image|>) — the single placeholder the
             # Gemma4 chat template inserts once per image in the prompt.
-            image_token = hf_processor.image_token
-
             def get_replacement_image(item_idx: int):
                 images = mm_items.get_items(
                     "image", (ImageEmbeddingItems, ImageProcessorItems)
@@ -292,7 +294,7 @@ class QaicGemma4MultiModalProcessor(Gemma4MultiModalProcessor):
             prompt_updates.append(
                 PromptReplacement(
                     modality="image",
-                    target=image_token,
+                    target=[hf_processor.image_token_id],
                     replacement=get_replacement_image,
                 )
             )
