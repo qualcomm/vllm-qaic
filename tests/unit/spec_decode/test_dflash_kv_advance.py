@@ -787,7 +787,7 @@ def test_runner_context_gate_reserves_dflash_bonus_slot(method, seq_len):
         kv_connector_output=None,
         use_async_scheduling=False,
         is_kv_producer=False,
-        execute_model_state=(scheduler, None, None, metadata) + (None,) * 6,
+        execute_model_state=(scheduler, None, None, metadata) + (None,) * 7,
         _sample=lambda *args: None,
         input_batch=SimpleNamespace(
             prev_sampled_token_ids=None, sampling_metadata=None
@@ -798,7 +798,7 @@ def test_runner_context_gate_reserves_dflash_bonus_slot(method, seq_len):
         num_spec_tokens=15,
         effective_drafter_max_model_len=4096,
         _bookkeeping_sync=lambda *args: (0, None, None, [[7]], {}, ["r"], {"r": 0}, []),
-        model=SimpleNamespace(),
+        model=SimpleNamespace(include_sampler=False),
         batch_indices=np.array([0]),
         _tlm_hidden_buf=None,
         drafter=SimpleNamespace(

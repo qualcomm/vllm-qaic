@@ -275,8 +275,13 @@ def test_prompt_features_are_not_bound_as_hardware_kv(dflash):
     handoff = Mock()
     model = SimpleNamespace(
         dflash_disagg=dflash,
-        kv_cache_info=[((1, 2, 16, 4), np.float32, 512)],
-        session=SimpleNamespace(set_data_for_kv_handoff=handoff, decode_buff_map={}),
+        include_sampler=False,
+        kv_cache_info=[((1, 2, 16, 4), np.float32, 512, KVCacheKind.FA)],
+        session=SimpleNamespace(
+            set_data_for_kv_handoff=handoff,
+            decode_buff_map={},
+            _is_minimax_m3=False,
+        ),
         decode_execObj_idx=0,
     )
     buffers = [[kv, features] if dflash else [kv]]
@@ -285,6 +290,36 @@ def test_prompt_features_are_not_bound_as_hardware_kv(dflash):
     assert handoff.call_args.args[0][0] is kv
     if dflash:
         assert buffers[0][-1] is features
+
+
+@pytest.mark.parametrize("kind", [KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX])
+def test_non_dflash_handoff_preserves_main_resharding(kind):
+    kv = np.arange(7, dtype=np.float32).reshape(1, 1, 7, 1)
+    handoff, slicing = Mock(), Mock(return_value="resharded-spec")
+    model = SimpleNamespace(
+        dflash_disagg=False,
+        include_sampler=False,
+        index_block_size=2,
+        kv_cache_info=[((1, 2, 8, 1), np.float32, 64, kind)],
+        session=SimpleNamespace(
+            set_data_for_kv_handoff=handoff,
+            build_slicing_spec_handle_from_buffers=slicing,
+            decode_buff_map=[("cache", 0)],
+            _is_minimax_m3=True,
+        ),
+        decode_execObj_idx=0,
+    )
+    buffers = [[kv]]
+    QaicCausalLM._kv_handoff(model, [0], buffers)
+    expected = (
+        [[0, 1, 4, 5], [2, 3, 6, 0]]
+        if kind == KVCacheKind.INDEX
+        else [[0, 2, 4, 6], [1, 3, 5, 0]]
+    )
+    np.testing.assert_array_equal(buffers[0][0][0, :, :, 0], expected)
+    assert handoff.call_args.args[0][0] is buffers[0][0]
+    assert slicing.call_args.args[0]["cache"] is buffers[0][0]
+    assert handoff.call_args.kwargs["slicing_spec_handle"] == "resharded-spec"
 
 
 @pytest.fixture
@@ -439,17 +474,22 @@ def test_dflash_guards_do_not_restrict_other_methods(platform_config, method):
 
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
 @pytest.mark.parametrize("model_type", ["qwen3", "llama"])
+@pytest.mark.parametrize("native_heads", [1, 2])
 def test_completed_prompt_buffer_registered_only_for_dflash(
-    monkeypatch, role, model_type
+    monkeypatch, role, model_type, native_heads
 ):
     from vllm_qaic.model_loader import qaic
     from vllm_qaic.worker import model_runner
 
     kv_info = [((1, 2, 128, 4), np.dtype("float16"), 2048, KVCacheKind.FA)]
+    native_info = [
+        ((1, native_heads, 128, 4), np.dtype("float16"), 2048, KVCacheKind.FA)
+    ]
     model = SimpleNamespace(
         disagg_serving_en=True,
         dflash_disagg=True,
         kv_cache_info=kv_info,
+        native_kv_cache_info=native_info,
         config=SimpleNamespace(
             model_type=model_type,
             get_text_config=lambda: SimpleNamespace(hidden_size=8),
@@ -483,6 +523,9 @@ def test_completed_prompt_buffer_registered_only_for_dflash(
         runner.vllm_config, "target", raise_on_compile_complete=role == "kv_producer"
     )
     assert len(kv_info) == 1 and len(runner.kv_cache_info) == 2
+    assert len(model.native_kv_cache_info) == 1
+    assert runner.native_kv_cache_info[:-1] == native_info
+    assert runner.native_kv_cache_info[-1] == runner.kv_cache_info[-1]
     assert runner.kv_cache_info[-1] == (
         (1, 1, 128, 8),
         np.dtype("float16"),
