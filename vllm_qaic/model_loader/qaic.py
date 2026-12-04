@@ -49,7 +49,12 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
 from vllm_qaic.platform import AIC_HW_VERSION_AI200
-from vllm_qaic.utils.qaic_utils import _clean_config, compute_max_decode_tokens
+from vllm_qaic.utils.qaic_utils import (
+    DFLASH_MODEL_TYPES,
+    DFLASH_VLM_MODEL_TYPES,
+    _clean_config,
+    compute_max_decode_tokens,
+)
 
 from .m3_kv_layout import attention_cp1_to_cpn, index_cp1_to_cpn
 
@@ -212,6 +217,13 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             if vllm_config.speculative_config
             else None
         )
+        self.is_dflash_target = _method == "dflash"
+        self.dflash_disagg = _method == "dflash" and bool(
+            vllm_config.kv_transfer_config
+        )
+        self._dflash_pipeline_buffers: list[dict[str, np.ndarray]] = []
+        self._dflash_pipeline_pending: dict[int, tuple] = {}
+        self._dflash_prefill_hidden: dict[int, np.ndarray] = {}
         self.is_kv_consumer: bool = bool(
             vllm_config.kv_transfer_config
             and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
@@ -288,6 +300,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         prefill_output_offset: int = 0,  # First prefill row after decode rows.
         penalty_token_ids: list[tuple[list[int], list[int]]] | None = None,
     ) -> Queue | None:
+        if is_prompt and getattr(self, "dflash_hybrid", False):
+            # A new prompt must not inherit a pending prefix from a reused cache slot.
+            self._dflash_prefix_positions[:, batch_indices] = -1
+            self._dflash_decode_slots = None
         if self.is_pooling_model and not self.is_multimodal_model:
             output = self._run_encode(prefill_cum_sum, input_ids, positions)
             return output
@@ -451,7 +467,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
         Reads the ``input_ids`` binding shapes and collects every distinct
         ``seq_len`` value that does NOT match ``prefill_seq_len``.  Each such
-        value ``s`` corresponds to a decode specialization for ``K = s - 1``.
+        value ``s`` corresponds to ``K = s - 1``, or ``K = s // 2 - 1``
+        for DFlash hybrid QPCs with equal replay and verification blocks.
 
         Falls back to ``self.decode_ks`` (set at init time from the method name)
         if allowed_shapes is unavailable or empty.  This makes the feature
@@ -464,7 +481,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             for i in range(len(self.session.allowed_shapes)):
                 s = self.session.allowed_shapes[i][input_idx][1][1]
                 if s != self.prefill_seq_len:
-                    k = s - 1
+                    k = (s // 2 if getattr(self, "dflash_hybrid", False) else s) - 1
                     if k not in ks:
                         ks.append(k)
             if ks:
@@ -556,13 +573,28 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         e = time.perf_counter() - s
         logger.info("Successfully loaded QPC in %s secs", e)
 
-        # DFlash TLM: bind a scratch hidden_states output on every run (required
-        # by the QPC even outside DFlash steps, e.g. the warm-up dummy run).
-        _hs_info = self.get_io_shape_and_dtype("hidden_states", is_input=False)
-        self._dflash_prefill_hidden_scratch: np.ndarray | None = None
+        # Bind exported hidden states even when no caller consumes them,
+        # including warm-up runs. The output name depends on the QPC.
+        self.tlm_hidden_states_name = (
+            "target_hidden_states"
+            if self.is_dflash_target
+            and "target_hidden_states" in self.session.output_names
+            else "hidden_states"
+        )
+        _hs_info = self.get_io_shape_and_dtype(
+            self.tlm_hidden_states_name, is_input=False
+        )
+        self.tlm_hidden_size = _hs_info[0][-1] if _hs_info is not None else None
+        if _hs_info is not None and self.is_dflash_target:
+            self.tlm_hidden_size = self._get_tlm_hidden_size()
+        self._prefill_hidden_scratch: np.ndarray | None = None
         if _hs_info is not None and not isinstance(self.prefill_seq_len, (list, tuple)):
-            _hidden_size = self.config.get_text_config().hidden_size
-            self._dflash_prefill_hidden_scratch = np.zeros(  # nosemgrep
+            _hidden_size = (
+                self.tlm_hidden_size
+                if self.is_dflash_target
+                else self.config.get_text_config().hidden_size
+            )
+            self._prefill_hidden_scratch = np.zeros(  # nosemgrep
                 (1, self.prefill_seq_len, _hidden_size), dtype=_hs_info[1]
             )
 
@@ -677,6 +709,24 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         # [(kv_shape, kv_type, kv_size, kv_kind)]
         return self.session.kv_cache_info
 
+    def _get_binding_shapes(self, name: str, is_input: bool = True):
+        # Prefer logical specialization shapes over potentially flattened bindings.
+        shapes = self.session.get_bindings_shapes([name]).get(name, [])
+        if not shapes and (
+            info := self.get_io_shape_and_dtype(name, is_input=is_input)
+        ):
+            shapes = [info[0]]
+        return shapes
+
+    def _get_tlm_hidden_size(self) -> int:
+        """Read the fixed feature width from logical hidden-state output shapes."""
+        shapes = self._get_binding_shapes(self.tlm_hidden_states_name, is_input=False)
+        if not shapes:
+            raise ValueError("Target QPC is missing target hidden states.")
+        if any(len(s) != 3 for s in shapes) or len({s[-1] for s in shapes}) != 1:
+            raise ValueError("Target hidden states require a fixed feature width.")
+        return shapes[0][-1]
+
     @property
     def native_kv_cache_info(self) -> list[tuple]:
         native_info = []
@@ -714,14 +764,16 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             self._ods_handoff_buffers.clear()
         for row, bidx in enumerate(batch_indices):
             if kv_caches[bidx] is not None and len(kv_caches[bidx]) > 0:
-                assert len(self.kv_cache_info) == len(kv_caches[bidx]), (
-                    f"KV buffer count mismatch: "
-                    f"expected {len(self.kv_cache_info)} buffers, "
-                    f"got {len(kv_caches[bidx])}"
+                # Prompt features travel with KV but are not target-device KV bindings.
+                target_kv = (
+                    kv_caches[bidx][:-1] if self.dflash_disagg else kv_caches[bidx]
+                )
+                assert len(self.kv_cache_info) == len(target_kv), (
+                    "KV buffer count mismatch"
                 )
                 resharded = False
-                for buff_idx in range(len(kv_caches[bidx])):
-                    buf = kv_caches[bidx][buff_idx]
+                for buff_idx in range(len(target_kv)):
+                    buf = target_kv[buff_idx]
                     kv_kind = self.kv_cache_info[buff_idx][3]
                     target_heads = self.kv_cache_info[buff_idx][0][1]
                     # reshard the CP=1 prefill KV into the
@@ -753,7 +805,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                                         (0, 0),
                                     ],
                                 )
-                            kv_caches[bidx][buff_idx] = index_cp1_to_cpn(
+                            target_kv[buff_idx] = index_cp1_to_cpn(
                                 buf, cp, self.index_block_size, padded_len, head_dim
                             )
                         elif kv_kind in (KVCacheKind.FA, KVCacheKind.MSA):
@@ -775,16 +827,20 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                                     ],
                                 )
                             kv_heads = buf.shape[1]
-                            kv_caches[bidx][buff_idx] = attention_cp1_to_cpn(
+                            target_kv[buff_idx] = attention_cp1_to_cpn(
                                 buf, cp, kv_heads, padded_len // cp, head_dim
                             )
-                    elif buf.size > 0 and target_heads != buf.shape[1]:
+                    elif (
+                        kv_kind == KVCacheKind.FA
+                        and buf.size > 0
+                        and target_heads != buf.shape[1]
+                    ):
                         # broadcast MLA buffers across num heads (zero-copy)
                         assert buf.shape[1] == 1, (
                             f"MLA KV head expansion expects num_heads=1 in received "
                             f"buffer, got {buf.shape[1]} (shape={buf.shape})"
                         )
-                        kv_caches[bidx][buff_idx] = np.broadcast_to(
+                        target_kv[buff_idx] = np.broadcast_to(
                             buf, (buf.shape[0], target_heads) + buf.shape[2:]
                         )
 
@@ -795,7 +851,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     buf_dict = dict(
                         zip(
                             [name for name, _ in self.session.decode_buff_map],
-                            kv_caches[bidx],
+                            target_kv,
                             strict=True,
                         )
                     )
@@ -803,7 +859,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         self.session.build_slicing_spec_handle_from_buffers(buf_dict)
                     )
                 _ = self.session.set_data_for_kv_handoff(
-                    kv_caches[bidx],
+                    target_kv,
                     [("batch_index", bidx), ("ctx_start", 0)],
                     self.session.decode_buff_map,
                     self.decode_execObj_idx or 0,
@@ -860,6 +916,22 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         if self.last_decode:
             self.last_decode = False
 
+        if self.dflash_disagg:
+            assert logits is not None
+            scratch = self._prefill_hidden_scratch
+            assert scratch is not None
+            if not self._dflash_pipeline_buffers:
+                self._dflash_pipeline_buffers = [
+                    {
+                        self.tlm_hidden_states_name: np.empty_like(scratch),
+                        "logits": np.empty_like(logits[:1]),
+                    }
+                    for _ in range(self.session.prefill_num_execObj)
+                ]
+                if "image_idx_output" in self.session.output_names:
+                    for buffers in self._dflash_pipeline_buffers:
+                        buffers["image_idx_output"] = np.empty((1, 1), dtype=np.int64)
+
         # One CCL bucket for the batch, keyed off each request's TOTAL prompt
         # length (final position) so every chunk of a request keeps one bucket
         # across steps — positions.max() would only see the current chunk.
@@ -912,18 +984,45 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             chunk_inputs = dict()
             batch_index = batch_indices[index]
             chunk_inputs["batch_index"] = batch_indices[index : index + 1].reshape(1, 1)
+            if self.dflash_disagg and pids.reshape(-1)[0] == 0:
+                assert num_prompt_tokens_prefill is not None
+                assert self._prefill_hidden_scratch is not None
+                # Partial scheduler steps keep their features until the final chunk.
+                shape = (
+                    int(num_prompt_tokens_prefill[index]),
+                    self.tlm_hidden_size,
+                )
+                self._dflash_prefill_hidden[batch_index] = np.zeros(
+                    shape, dtype=self._prefill_hidden_scratch.dtype
+                )
             if lora_ids is not None:
                 chunk_inputs["lora_ids"] = lora_ids
             if mm_kwargs_list and (mm_kwargs := mm_kwargs_list[index]):
                 chunk_inputs.update(mm_kwargs)
 
             # chunk the request
+            image_offsets = None
+            if self.dflash_disagg and "image_idx" in chunk_inputs:
+                image_token_id = getattr(self.config, "image_token_id", None)
+                if image_token_id is None:
+                    raise ValueError("DFlash image cursors require image_token_id.")
+                image_offsets = np.concatenate(
+                    ([0], np.cumsum(iids == image_token_id, dtype=np.int64))
+                )
             n_chunks: int = iids.shape[-1] // self.prefill_seq_len
             assert n_chunks > 0
             for chunk in range(n_chunks):
+                if self.dflash_disagg:
+                    # Each in-flight chunk owns its bindings until completion.
+                    chunk_inputs = dict(chunk_inputs)
                 last_chunk = False
                 lower_idx = int(chunk * self.prefill_seq_len)
                 upper_idx = int((chunk + 1) * self.prefill_seq_len)
+                if image_offsets is not None:
+                    # Pipeline chunks cannot wait on the previous image cursor output.
+                    chunk_inputs["image_idx"] = np.array(
+                        [[image_offsets[lower_idx]]], dtype=np.int64
+                    )
                 if chunk + 1 == n_chunks and not prefill_is_partial[index]:
                     last_chunk = True
                 chunk_inputs["input_ids"] = iids[lower_idx:upper_idx].reshape(
@@ -951,6 +1050,17 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     chunk_inputs["position_ids"] = pids[lower_idx:upper_idx].reshape(
                         1, self.prefill_seq_len
                     )
+
+                if (
+                    last_chunk
+                    and self.dflash_disagg
+                    and getattr(self, "dflash_hybrid", False)
+                ):
+                    # The consumer verifies this token against the transferred prefix.
+                    chunk_inputs["position_ids"] = chunk_inputs["position_ids"].copy()
+                    chunk_inputs["position_ids"][
+                        ..., n_prompt_tokens - lower_idx - 1
+                    ] = -1
 
                 if self.comp_ctx_lengths_prefill is not None:
                     # Single batch-wide bucket chosen before the loop; held constant.
@@ -980,12 +1090,27 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         self.pending_prefill_batch_queues.popleft()
                     eid = self.pending_prefill_batch_queues[0].get(timeout=120)
                     self.complete_inf(eid, True)
+                if self.dflash_disagg:
+                    buffers = self._dflash_pipeline_buffers.pop()
+                    if "num_logits_to_keep" in self.session.input_names:
+                        chunk_inputs.update(self.prefill_num_logits_buffer or {})
+                    chunk_inputs.update(buffers)
                 # Submit Chunk to LRT Queue
+                handoff = kv_caches[batch_index] if last_chunk else None
+                if self.dflash_disagg and handoff is not None:
+                    handoff = handoff[:-1]
                 exec_obj_idx = self.session.np_run_pipeline(
                     inputs=chunk_inputs,
                     last_chunk=last_chunk,
-                    kv_cache_buffers=kv_caches[batch_index] if last_chunk else None,
+                    kv_cache_buffers=handoff,
                 )
+                if self.dflash_disagg:
+                    self._dflash_pipeline_pending[exec_obj_idx] = (
+                        chunk_inputs,
+                        logits[index : index + 1],
+                        kv_caches[batch_index][-1] if last_chunk else None,
+                        buffers,
+                    )
                 if self.comp_ctx_lengths_prefill is not None:
                     # Record the bucket this slot is now running so future
                     # batches can fold it into max(active_ccl.values()).
@@ -1036,6 +1161,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         # DFlash: global chunk counter into the per-chunk hidden-state buffers.
         _dflash_chunk_idx = 0
         for i, idx_end in enumerate(prefill_cum_sum):
+            # A new prompt must not inherit the previous request's staged prefix.
+            if getattr(self, "dflash_hybrid", False):
+                self._dflash_prefix_positions[:, batch_indices[i]] = -1
             # extract indices of specific request
             iids = input_ids[idx_start:idx_end]
             pids = positions[..., idx_start:idx_end]
@@ -1093,6 +1221,13 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     1, self.num_gpu_blocks_per_batch
                 )
                 chunk_inputs["slot_id"] = slot_id[i : i + 1]
+            if (
+                getattr(self, "is_dflash_vlm", False)
+                and "image_idx_output" in chunk_inputs
+            ):
+                # Keep a private buffer for input/output swapping so device
+                # writes cannot modify the shared initial image index.
+                chunk_inputs["image_idx"] = chunk_inputs["image_idx"].copy()
             # chunk the request
             n_chunks: int = iids.shape[-1] // self.prefill_seq_len
 
@@ -1161,12 +1296,14 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
                 # DFlash: bind per-chunk hidden-states output buffers for the DLM.
                 if tlm_prefill_hidden_chunks is not None:
-                    chunk_inputs["hidden_states"] = tlm_prefill_hidden_chunks[
-                        _dflash_chunk_idx
-                    ]
+                    chunk_inputs[self.tlm_hidden_states_name] = (
+                        tlm_prefill_hidden_chunks[_dflash_chunk_idx]
+                    )
                     _dflash_chunk_idx += 1
-                elif self._dflash_prefill_hidden_scratch is not None:
-                    chunk_inputs["hidden_states"] = self._dflash_prefill_hidden_scratch
+                elif self._prefill_hidden_scratch is not None:
+                    chunk_inputs[self.tlm_hidden_states_name] = (
+                        self._prefill_hidden_scratch
+                    )
 
                 if self.session.prefill_available_exec_objs.empty():
                     logger.debug(
@@ -1179,6 +1316,16 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 logger.debug("Ran prefill on %s", exec_obj_idx)
                 if not self.use_async_scheduling:
                     self.session.complete_inf(exec_obj_idx, True)
+                    if (
+                        getattr(self, "is_dflash_vlm", False)
+                        and "image_idx_output" in chunk_inputs
+                    ):
+                        # Reuse the completed output as the next input without
+                        # copying data or aliasing input and output storage.
+                        chunk_inputs["image_idx"], chunk_inputs["image_idx_output"] = (
+                            chunk_inputs["image_idx_output"],
+                            chunk_inputs["image_idx"],
+                        )
                     if self.include_sampler and self.decode_next_tokens is not None:
                         # Merge after completion so decode cannot overwrite prefill.
                         self.decode_next_tokens.setdefault(
@@ -1239,28 +1386,42 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         callback: Callable | None = None,
         dflash_decode_hidden_buf: np.ndarray | None = None,
     ) -> None:
-        # Use the per-step K set by QaicModelRunner.  Falls back to max K so
+        hybrid = getattr(self, "dflash_hybrid", False)
+        # Use the per-step K set by QaicModelRunner. Falls back to max K so
         # the method is callable without a runner (e.g., unit tests).
         current_k = self.active_k
-        mdt = current_k + 1  # tokens per decode request for this step
-        num_tokens = input_ids.shape[0]
-        num_decodes = num_tokens // mdt  # number of decode requests
+        mdt = current_k + 1
+        num_decodes = input_ids.shape[0] // mdt
         batch_inputs = self.decode_batch_inputs_by_k[current_k]
-        batch_inputs["input_ids"][:num_decodes] = input_ids.reshape(num_decodes, mdt)
+        decode_ids = batch_inputs["input_ids"]
+        decode_positions = batch_inputs["position_ids"]
+        prefix_len = mdt if hybrid else 0
+        if hybrid:
+            # Fill the preallocated replay half; verification goes in the suffix.
+            # Prefix positions already mask unaccepted tokens with -1.
+            batch_indices = np.asarray(batch_indices[:num_decodes], dtype=np.int64)
+            self._dflash_decode_slots = batch_indices.copy()
+            for row, slot in enumerate(batch_indices):
+                decode_ids[row, :prefix_len] = self._dflash_prefix_ids[slot]
+                decode_positions[:, row, :prefix_len] = self._dflash_prefix_positions[
+                    :, slot
+                ]
+        decode_ids[:num_decodes, prefix_len:] = input_ids.reshape(num_decodes, mdt)
         if self.uses_mrope:
             # positions shape: (4, num_decodes * mdt) -> (4, num_decodes, mdt)
-            batch_inputs["position_ids"][:, :num_decodes] = positions.reshape(
+            decode_positions[:, :num_decodes, prefix_len:] = positions.reshape(
                 4, num_decodes, mdt
             )
         else:
-            batch_inputs["position_ids"][:num_decodes] = positions.reshape(
+            decode_positions[:num_decodes, prefix_len:] = positions.reshape(
                 num_decodes, mdt
             )
         if logits is not None and not self.include_sampler:
             batch_inputs["logits"] = logits
         # DFlash: capture TLM decode hidden states for the DLM.
-        if dflash_decode_hidden_buf is not None:
-            batch_inputs["hidden_states"] = dflash_decode_hidden_buf
+        hidden_buf = self._dflash_decode_hidden if hybrid else dflash_decode_hidden_buf
+        if hidden_buf is not None:
+            batch_inputs[self.tlm_hidden_states_name] = hidden_buf
         if num_decodes < self.decode_bsz:
             batch_inputs["input_ids"][num_decodes:] = -1
             batch_inputs["position_ids"][..., num_decodes:, :] = -1
@@ -1282,9 +1443,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 batch_inputs["block_table"][num_decodes:] = np.iinfo(np.int64).max
                 batch_inputs["slot_id"][num_decodes:] = 0
 
-        # For spec-decode target: include num_logits_to_keep in batch_inputs
-        # so the hardware knows how many token positions to compute logits for.
-        if self.is_spec_decode_target_model:
+        if (
+            self.is_spec_decode_target_model
+            and "num_logits_to_keep" in self.session.input_names
+        ):
             batch_inputs.update(self.decode_num_logits_buffer_by_k[current_k])
         if self.include_sampler:
             ods_params = cast(dict[str, np.ndarray], sampling_params)
@@ -1299,7 +1461,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
         if self.comp_ctx_lengths_decode is not None:
             assert self.list_of_comp_ctx_lengths is not None
-            max_position_id = positions.max().item()
+            max_position_id = decode_positions[..., :num_decodes, :].max().item()
             batch_inputs["comp_ctx_lengths"] = self.list_of_comp_ctx_lengths[
                 max(self.list_of_comp_ctx_lengths.keys())
             ]
@@ -1318,6 +1480,17 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
         if not self.use_async_scheduling:
             self.session.complete_inf(exec_obj_idx, is_prefill=False)
+        if hybrid:
+            # QEfficient right-aligns logits for a partial verification suffix.
+            valid_counts = (decode_positions[0, :num_decodes, prefix_len:] >= 0).sum(
+                axis=1
+            )
+            for row, count in enumerate(valid_counts):
+                if 0 < count < mdt:
+                    logits[row, :count] = logits[row, -count:].copy()
+            if dflash_decode_hidden_buf is not None:
+                # The drafter needs only the new block, not the commit prefix.
+                dflash_decode_hidden_buf[:] = self._dflash_decode_hidden[:, prefix_len:]
         return
 
     def _run_encode(self, prefill_cum_sum, input_ids, positions):
@@ -1429,6 +1602,22 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             # Slot is no longer in flight; drop its CCL so max(active_ccl)
             # reflects only what's still running.
             self.active_ccl[index] = 0
+
+        if is_prefill and self.dflash_disagg:
+            pending = self._dflash_pipeline_pending.pop(index, None)
+            if pending is not None:
+                # Collect features only after completion, before reusing outputs.
+                inputs, logits, handoff, buffers = pending
+                logits[:] = inputs["logits"]
+                slot = int(inputs["batch_index"].item())
+                positions = inputs["position_ids"][0].reshape(-1)
+                valid = positions >= 0
+                hidden = self._dflash_prefill_hidden[slot]
+                hidden[positions[valid]] = inputs[self.tlm_hidden_states_name][0, valid]
+                if handoff is not None:
+                    handoff[0, 0, : hidden.shape[0]] = hidden
+                    del self._dflash_prefill_hidden[slot]
+                self._dflash_pipeline_buffers.append(buffers)
 
     @property
     def decode_execObj_idx(self) -> int | None:
@@ -1582,6 +1771,20 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             if getattr(self, "default_mm_kwargs", None):
                 for _decode_inputs in self.decode_batch_inputs_by_k.values():
                     _decode_inputs.update(self.default_mm_kwargs)
+                    if self.dflash_disagg:
+                        if "mm_token_type_ids" in _decode_inputs:
+                            _decode_inputs["mm_token_type_ids"] = np.zeros_like(
+                                _decode_inputs["input_ids"]
+                            )
+                        if getattr(self, "dflash_hybrid", False):
+                            _decode_inputs["cache_commit"] = np.zeros(
+                                (1,), dtype=np.int64
+                            )
+                        width = _decode_inputs["input_ids"].shape[1]
+                        _decode_inputs[self.tlm_hidden_states_name] = np.empty(
+                            (self.decode_bsz, width, self.tlm_hidden_size),
+                            dtype=self._prefill_hidden_scratch.dtype,
+                        )
             self.decode_batch_inputs = self.decode_batch_inputs_by_k[self.decode_ks[-1]]
         # TODO: Clean up
         # self._input_map_chg_needed = "decoder_input_ids" in self.session.input_names
@@ -1633,6 +1836,12 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         prefill_inputs["lora_ids"] = np.arange(
                             self.prefill_bsz
                         ).reshape(-1, 1)
+                    if self.dflash_disagg:
+                        prefill_inputs[self.tlm_hidden_states_name] = np.empty_like(
+                            self._prefill_hidden_scratch
+                        )
+                        if "num_logits_to_keep" in self.session.input_names:
+                            prefill_inputs.update(self.prefill_num_logits_buffer or {})
                     if self.is_multimodal_model and self.default_mm_kwargs:
                         prefill_inputs.update(self.default_mm_kwargs)
                     if "block_table" in self.session.input_names:
@@ -1680,7 +1889,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     self.decode_batch_inputs["comp_ctx_lengths"] = np.zeros(
                         self.comp_ctx_lengths_decode[-1], dtype=np.int64
                     )
-                if self.is_spec_decode_target_model:
+                if (
+                    self.is_spec_decode_target_model
+                    and "num_logits_to_keep" in self.session.input_names
+                ):
                     self.decode_batch_inputs.update(
                         self.decode_num_logits_buffer_by_k[self.active_k]
                     )
@@ -1701,6 +1913,11 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 def _derive_dflash_config(vllm_config) -> None:
     """Derive DFlash metadata into additional_config['dflash_cfg'] (idempotent)."""
     spec_config = vllm_config.speculative_config
+    model_type = spec_config.target_model_config.hf_config.model_type
+    if model_type not in DFLASH_MODEL_TYPES:
+        raise ValueError(
+            f"DFlash is not supported for target model type {model_type!r}."
+        )
     additional_config = vllm_config.additional_config
     if additional_config is None:
         additional_config = {}
@@ -1708,6 +1925,7 @@ def _derive_dflash_config(vllm_config) -> None:
     if "dflash_cfg" in additional_config:
         return
     dlm_hf = spec_config.draft_model_config.hf_config
+    is_dflash2 = "DFlash2DraftModel" in (getattr(dlm_hf, "architectures", None) or [])
     dflash_section = getattr(dlm_hf, "dflash_config", None)
     if dflash_section is None and hasattr(dlm_hf, "to_dict"):
         dflash_section = dlm_hf.to_dict().get("dflash_config")
@@ -1741,14 +1959,22 @@ def _derive_dflash_config(vllm_config) -> None:
             f"block_size; got prefill_seq_len={tlm_prefill_seq_len}, "
             f"block_size={block_size}."
         )
+    # DFlash2 keeps PR #1472's checkpoint layer-index convention.
+    layer_offset = 0 if is_dflash2 else 1
     additional_config["dflash_cfg"] = {
         "block_size": block_size,
-        # TLM captures hidden states after the layer fires, so ids are +1.
-        "target_layer_ids": [i + 1 for i in target_layer_ids],
+        "target_layer_ids": [i + layer_offset for i in target_layer_ids],
         "mask_token_id": mask_token_id,
         "tlm_repo": spec_config.target_model_config.model,
+        "tlm_model_type": spec_config.target_model_config.hf_config.model_type,
         "dlm_repo": spec_config.draft_model_config.model,
     }
+    if is_dflash2:
+        additional_config["dflash_cfg"]["is_dflash2"] = True
+        logger.info(
+            "QAIC DFlash2 uses argmax drafting; candidate-selector rescoring "
+            "is disabled."
+        )
 
 
 def load_qaic_model(
@@ -2185,13 +2411,20 @@ def get_hf_model(
     if hf_config.model_type in _CONFIG_REGISTRY or not is_json_serializable(hf_config):
         # If vllm uses a custom model config class,
         # convert it back to the transformers config class
-        from transformers import AutoConfig
+        import transformers
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
-        pretrained_hf_config = AutoConfig.from_pretrained(
+        config_cls = transformers.AutoConfig
+        # AutoConfig may have been overridden by vLLM's compatibility registry.
+        if hf_config.model_type in _CONFIG_REGISTRY:
+            config_name = CONFIG_MAPPING_NAMES.get(hf_config.model_type)
+            if config_name is not None:
+                config_cls = getattr(transformers, config_name)
+        pretrained_hf_config = config_cls.from_pretrained(
             model_config.model,
             trust_remote_code=model_config.trust_remote_code,
         )
-        hf_config = AutoConfig.from_pretrained(
+        hf_config = config_cls.from_pretrained(
             model_config.model,
             trust_remote_code=model_config.trust_remote_code,
             **hf_config.to_dict(),
@@ -2257,7 +2490,6 @@ def get_hf_model(
         elif model_config.hf_config.model_type != "internvl_chat":
             # InternVL uses QEFFAutoModelForCausalLM (the default class)
             model_type = "imagetext"
-        # Speculative decoding not supported with multimodality
         # On-device sampling is supported with multimodality
         # Continuous batching is supported for dual QPC VLMs
         # Continuous batching is not supported for audio models
@@ -2386,6 +2618,11 @@ def _get_qaic_compile_config(
     # Number of kv cache blocks should be same as num_gpu_blocks, if CPL==blk_size
     kv_cache_batch_size = vllm_config.cache_config.num_cpu_blocks
     additional_config = vllm_config.additional_config or {}
+    dflash_cfg = additional_config.get("dflash_cfg")
+    is_dflash_vlm = (
+        dflash_cfg is not None
+        and dflash_cfg.get("tlm_model_type") in DFLASH_VLM_MODEL_TYPES
+    )
     is_kv_consumer = bool(
         vllm_config.kv_transfer_config
         and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
@@ -2423,7 +2660,7 @@ def _get_qaic_compile_config(
         "mxfp6_matmul": mxfp6_en,
         "mxint8_kv_cache": mxint8_en,
         "num_speculative_tokens": None,
-        "aic_enable_depth_first": True,
+        "aic_enable_depth_first": not is_dflash_vlm,
         "mos": -1,
         "prefill_only": prefill_only,
         "compile_only": False,
@@ -2512,7 +2749,6 @@ def _get_qaic_compile_config(
     if cfg["mos"] == -1:
         del cfg["mos"]
     num_logits_to_keep = None
-    dflash_cfg = additional_config.get("dflash_cfg")
     # DFlash DLM build: prefill-only with prefill_seq_len == block_size.
     if speculative_model_type == "draft" and dflash_cfg is not None:
         block_size = int(dflash_cfg["block_size"])
@@ -2619,10 +2855,66 @@ def _get_qaic_compile_config(
         if speculative_model_type == "draft":
             qaic_config["dflash_dlm"] = True
             qaic_config["dflash_tlm_repo"] = dflash_cfg["tlm_repo"]
+            if dflash_cfg.get("is_dflash2"):
+                # Phase one uses the existing argmax proposer, without top-k rescoring.
+                qaic_config["dflash_emit_selector_hidden"] = False
+                cfg["node_precision_info"] = True
+                cfg["use_onnx_subfunctions"] = False
+            if is_dflash_vlm:
+                # DFlashDLMTransform copies TLM embeddings into the draft; VLM
+                # checkpoints use this key instead of model.embed_tokens.weight.
+                qaic_config["dflash_tlm_embedding_key"] = (
+                    "model.language_model.embed_tokens.weight"
+                )
         elif speculative_model_type in ("target", "turbo"):
             qaic_config["target_layer_ids"] = dflash_cfg["target_layer_ids"]
             qaic_config["dflash_dlm_repo"] = dflash_cfg["dlm_repo"]
-
+            if dflash_cfg.get("is_dflash2"):
+                qaic_config["dflash2_checkpoint"] = dflash_cfg["dlm_repo"]
+                qaic_config["dflash_block_size"] = dflash_cfg["block_size"]
+            model_type = vllm_config.model_config.hf_config.model_type
+            if is_dflash_vlm:
+                # Export Gemma4 decoder blocks as subfunctions
+                # to avoid the slow flattened path with generated FP32 overrides.
+                cfg["use_onnx_subfunctions"] = model_type == "gemma4"
+                if not vllm_config.kv_transfer_config:
+                    cfg["split_model_io"] = True
+                cfg.pop("num_speculative_tokens", None)
+                # Image features remain resident while language chunks advance.
+                cfg.pop("vision_size", None)
+            if model_type == "gemma4":
+                # Use FP32 for Gemma4 nodes that can overflow in FP16.
+                # QEfficient excludes MatMul from these precision overrides.
+                cfg["node_precision_info"] = True
+            if model_type in {"qwen3_5", "qwen3_5_moe"}:
+                block_size = dflash_cfg["block_size"]
+                if block_size < 2 or block_size & (block_size - 1):
+                    raise ValueError(
+                        "Qwen3.5 DFlash requires power-of-two block_size >= 2."
+                    )
+                if (
+                    cfg["prefill_seq_len"] < 2 * block_size
+                    or cfg["prefill_seq_len"] % block_size
+                ):
+                    raise ValueError(
+                        "Qwen3.5 DFlash prefill_seq_len must be divisible by "
+                        "block_size and >= 2 * block_size."
+                    )
+                # Qwen3.5 verification uses the multi-token prefill graph;
+                # prefill_only selects that graph, not a disaggregated role.
+                cfg["prefill_only"] = True
+                if model_type == "qwen3_5_moe":
+                    cfg["enable_chunking"] = True
+            if vllm_config.kv_transfer_config:
+                if is_dflash_vlm:
+                    if not is_kv_consumer and int(cfg.get("stages", 1)) > 1:
+                        cfg["split_model_io"] = True
+                        cfg.pop("split_retained_state_io", None)
+                    else:
+                        cfg["split_retained_state_io"] = True
+                        cfg.pop("split_model_io", None)
+                if not is_kv_consumer:
+                    num_logits_to_keep = 1
     # On Device Sampling
     if cfg.get("aic_include_sampler") is not None:
         qaic_config["include_sampler"] = cfg["aic_include_sampler"]
@@ -2736,6 +3028,12 @@ def _get_qaic_compile_config(
         assert (
             (kv_role == "kv_producer" and cfg["prefill_only"])
             or (is_kv_consumer and not cfg["prefill_only"])
+            # Hybrid verification uses QEfficient's multi-token chunk graph too.
+            or (
+                is_kv_consumer
+                and is_dflash_vlm
+                and dflash_cfg["tlm_model_type"] in {"qwen3_5", "qwen3_5_moe"}
+            )
             or (kv_role == "kv_both" and cfg["prefill_only"] is None)
         ), (
             "prefill_only False is only supported for kv_consumer"

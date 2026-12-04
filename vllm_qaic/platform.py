@@ -608,6 +608,16 @@ class QaicPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        spec_config = vllm_config.speculative_config
+        is_dflash = spec_config is not None and spec_config.method == "dflash"
+        if (
+            vllm_config.kv_transfer_config
+            and is_dflash
+            and vllm_config.cache_config.enable_prefix_caching
+        ):
+            raise ValueError(
+                "DFlash disaggregation requires enable_prefix_caching=False."
+            )
         if _HAS_TRITON and not cls.is_aot:
             if "QAIC_NUM_CORES" not in os.environ:
                 os.environ.setdefault("QAIC_NUM_CORES", str(cls.get_num_cores()))
@@ -716,9 +726,22 @@ class QaicPlatform(Platform):
         assert not (vllm_config.lora_config and model_config.is_multimodal_model), (
             "LORA with Multi-modality is not yet supported for QAIC backend"
         )
-        assert not (
-            vllm_config.speculative_config and model_config.is_multimodal_model
-        ), "SPD with Multi-modality is not yet supported for QAIC backend"
+        if cls.is_aot and spec_config is not None:
+            cls._check_aot_speculative_config(vllm_config)
+
+        if spec_config and model_config.is_multimodal_model:
+            from vllm_qaic.utils.qaic_utils import DFLASH_VLM_MODEL_TYPES
+
+            if (
+                not is_dflash
+                or model_config.hf_config.model_type not in DFLASH_VLM_MODEL_TYPES
+            ):
+                raise ValueError(
+                    "QAIC multimodal speculative decoding currently supports "
+                    "DFlash with Qwen3.5, Qwen3.5-MoE, Qwen3-VL, and Gemma4 only."
+                )
+            if scheduler_config.async_scheduling:
+                raise ValueError("Multimodal DFlash requires async_scheduling=False.")
 
         if (
             cls.is_aot
@@ -790,9 +813,6 @@ class QaicPlatform(Platform):
                     "Falling back to non-async scheduling."
                 )
                 scheduler_config.async_scheduling = False
-
-        if cls.is_aot and vllm_config.speculative_config is not None:
-            cls._check_aot_speculative_config(vllm_config)
 
         cache_config = vllm_config.cache_config
         if cache_config and cls.is_aot:
@@ -875,13 +895,19 @@ class QaicPlatform(Platform):
                 # budget.  Setting max_num_batched_tokens to this value simultaneously
                 # gives the scheduler the correct per-step budget AND sizes the buffers
                 # large enough to never overflow after decode expansion.
+                max_num_batched_tokens = scheduler_config.max_num_seqs * (
+                    max(__prefill_seq_len)
+                    if isinstance(__prefill_seq_len, (list, tuple))
+                    else __prefill_seq_len
+                )
+                if is_dflash:
+                    max_num_batched_tokens += (
+                        spec_config.max_num_new_slots_for_drafting
+                        * scheduler_config.max_num_seqs
+                    )
+                # Include drafting slots in the cap, not in the previous budget.
                 scheduler_config.max_num_batched_tokens = min(
-                    scheduler_config.max_num_seqs
-                    * (
-                        max(__prefill_seq_len)
-                        if isinstance(__prefill_seq_len, (list, tuple))
-                        else __prefill_seq_len
-                    ),
+                    max_num_batched_tokens,
                     scheduler_config.max_num_batched_tokens,
                 )
                 # Without chunked prefill a prompt is scheduled whole, so the
@@ -954,18 +980,43 @@ class QaicPlatform(Platform):
             )
 
         # Disaggregated prefill/decode is supported standalone for now
-        if vllm_config.kv_transfer_config:
+        if kv := vllm_config.kv_transfer_config:
             assert not vllm_config.lora_config, (
                 "LORA with Disaggregated serving not yet supported for QAIC backend"
             )
             assert (
                 not vllm_config.speculative_config
                 or vllm_config.speculative_config.method
-                in ["ngram", "draft_model", "suffix"]
+                in ["ngram", "draft_model", "suffix", "dflash"]
             ), (
-                "Only ngram, suffix, and draft_model based SPD types are "
+                "Only ngram, suffix, draft_model, and DFlash SPD types are "
                 "supported with Disaggregated serving for QAIC backend"
             )
+            if is_dflash:
+                model, sched, cfg = model_config, scheduler_config, override_qaic_config
+                hybrid_target = model.hf_config.model_type in {"qwen3_5", "qwen3_5_moe"}
+                if model.is_attention_free or (
+                    (model.is_moe or model.is_hybrid) and not hybrid_target
+                ):
+                    raise ValueError(
+                        "DFlash disaggregation requires dense attention or Qwen3.5."
+                    )
+                if sched.async_scheduling or kv.kv_connector != "QaicConnector":
+                    raise ValueError("DFlash needs synchronous QaicConnector.")
+                ccl_keys = (
+                    "ccl_enabled",
+                    "comp_ctx_lengths_prefill",
+                    "comp_ctx_lengths_decode",
+                )
+                if any(cfg.get(key) for key in ccl_keys):
+                    raise ValueError("DFlash disaggregation does not support CCL.")
+                stages = int(cfg.get("stages", 1))
+                if kv.kv_role == "kv_producer" and stages > 1:
+                    sched.max_num_batched_tokens = (
+                        min(model.max_model_len, cfg["prefill_seq_len"] * (stages + 1))
+                        + spec_config.max_num_new_slots_for_drafting
+                        * sched.max_num_seqs
+                    )
             assert not (
                 vllm_config.kv_transfer_config.kv_role != "kv_producer"
                 and vllm_config.cache_config.enable_prefix_caching

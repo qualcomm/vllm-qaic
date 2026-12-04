@@ -35,7 +35,9 @@ def runner_config():
             speculative_config.uses_dynamic_speculative_decoding.return_value = False
         kv_transfer_config = None
         if role is not None:
-            kv_transfer_config = SimpleNamespace(kv_role=role)
+            kv_transfer_config = SimpleNamespace(
+                kv_role=role, kv_connector="QaicConnector"
+            )
         return SimpleNamespace(
             speculative_config=speculative_config,
             kv_transfer_config=kv_transfer_config,
@@ -125,6 +127,50 @@ def test_constructor_rejects_unsupported_speculative_method(runner_config):
         pytest.raises(ValueError, match="not yet supported"),
     ):
         QaicModelRunnerAoT(config, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("method", ["dflash", "draft_model"])
+@pytest.mark.parametrize("target_compile_only", [False, True])
+@pytest.mark.parametrize("draft_compile_only", [None, False, True])
+def test_draft_config_preserves_compile_only(
+    runner_config, method, target_compile_only, draft_compile_only
+):
+    config = runner_config(method, "kv_consumer")
+    draft_override = {"device_group": [8, 9, 10, 11]}
+    if draft_compile_only is not None:
+        draft_override["compile_only"] = draft_compile_only
+    config.additional_config = {
+        "override_qaic_config": {"compile_only": target_compile_only},
+        "draft_override_qaic_config": draft_override,
+    }
+    original_override = draft_override.copy()
+    proposer_class = (
+        "dflash_draft_model.QaicDFlashProposer"
+        if method == "dflash"
+        else "qaic_draft_model.QaicDraftModelProposer"
+    )
+    init_patch, postprocess_patch = _patch_runner_init()
+    with (
+        init_patch,
+        postprocess_patch,
+        patch(
+            "vllm.config.utils.replace",
+            side_effect=lambda value, **kw: SimpleNamespace(**{**vars(value), **kw}),
+        ) as replace,
+        patch(f"vllm_qaic.spec_decode.{proposer_class}") as proposer,
+    ):
+        QaicModelRunnerAoT(config, torch.device("cpu"))
+    draft_config = proposer.call_args.args[0]
+    if method == "dflash":
+        assert replace.call_args_list[0].kwargs["kv_transfer_config"] is None
+        assert draft_config.kv_transfer_config is None
+        assert draft_config.scheduler_config is not config.scheduler_config
+    assert config.kv_transfer_config.kv_role == "kv_consumer"
+    effective = draft_config.additional_config["override_qaic_config"]
+    assert effective.get("compile_only", False) == bool(
+        target_compile_only or draft_compile_only
+    )
+    assert config.additional_config["draft_override_qaic_config"] == original_override
 
 
 @pytest.mark.parametrize(
@@ -446,6 +492,7 @@ def test_decode_batch_input_helper_builds_static_shapes(lora_mode):
 
 def test_decode_ks_from_session_uses_decode_shapes():
     runner = SimpleNamespace(
+        is_dflash_target=False,
         session=SimpleNamespace(
             binding_index_map={"input_ids": 0},
             allowed_shapes=[[(0, (1, 1))], [(0, (1, 4))], [(0, (1, 128))]],
@@ -459,6 +506,7 @@ def test_decode_ks_from_session_uses_decode_shapes():
 
 def test_decode_ks_from_session_falls_back_when_shapes_are_unavailable():
     runner = SimpleNamespace(
+        is_dflash_target=False,
         session=SimpleNamespace(binding_index_map={}, allowed_shapes=[]),
         prefill_seq_len=128,
         decode_ks=[3],
@@ -489,6 +537,7 @@ def test_decode_k_mismatch_warnings(configured, available, messages, caplog):
 def test_compile_completion_is_deferred_when_draft_model_exists():
     spec_config = MagicMock()
     spec_config.uses_draft_model.return_value = True
+    spec_config.use_dflash.return_value = False
     model = SimpleNamespace(
         decode_ks=[0, 3],
         disagg_serving_en=False,
@@ -663,6 +712,7 @@ def test_disagg_compile_preserves_explicit_qaic_replication_config(
     assert compiled.qaic_config == {
         "replicate_kv_heads": False,
         "num_replicate_kv_heads": 2,
+        "blocking_mode": "",
     }
 
 
@@ -752,8 +802,9 @@ def test_disagg_compile_forwards_nested_qaic_config_to_qeff(
     ):
         compiled = qaic_model_loader._get_qaic_compile_config(config, "default")
 
-    assert compiled.qaic_config == user_qaic_config
-    assert compiled.cfg["qaic_config"] == user_qaic_config
+    expected = {**user_qaic_config, "blocking_mode": ""}
+    assert compiled.qaic_config == expected
+    assert compiled.cfg["qaic_config"] == expected
     assert config.additional_config["override_qaic_config"] == override
 
 

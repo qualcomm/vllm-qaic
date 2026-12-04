@@ -90,6 +90,12 @@ Decode Stage (Device Group 16..23)
 
 Enable with `--decode-speculative-config`:
 
+For DFlash, both language workers must receive `--speculative-config` so the
+prefill target exports prompt features. Only decode loads and prefills the draft.
+The [DFlash disaggregation example](speculative_decoding.md#dflash-text-and-vision-language-models)
+configures this completed-prompt handoff, including optional image encoding and
+Qwen3.5 dense/MoE recurrent-state transfer, without streaming DLM prefill.
+
 ```bash
 docker run --rm -it \
   --privileged --shm-size=4gb --network host \
