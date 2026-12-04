@@ -131,6 +131,7 @@ def test_dflash_vlm_matches_vanilla(vllm_runner, device_groups, target, draft):
         with vllm_runner(
             target,
             **common,
+            enable_chunked_prefill=True,
             additional_config=additional,
             speculative_config={
                 "method": "dflash",

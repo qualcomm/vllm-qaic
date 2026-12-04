@@ -719,6 +719,7 @@ def test_completed_prompt_buffer_registered_only_for_dflash(
     )
     draft = SimpleNamespace(load_model=Mock()) if role == "kv_consumer" else None
     runner = SimpleNamespace(
+        is_kv_consumer=role == "kv_consumer",
         model_config=SimpleNamespace(model="target"),
         num_spec_tokens=15,
         speculative_config=SimpleNamespace(
@@ -778,6 +779,7 @@ def test_compile_only_finishes_dlm_before_exit(monkeypatch, method, draft_error)
     )
     draft = SimpleNamespace(load_model=Mock(side_effect=draft_error))
     runner = SimpleNamespace(
+        is_kv_consumer=True,
         model_config=SimpleNamespace(model="target"),
         num_spec_tokens=15,
         speculative_config=SimpleNamespace(

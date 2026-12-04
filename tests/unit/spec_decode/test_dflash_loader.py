@@ -6,7 +6,7 @@
 from contextlib import nullcontext
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -102,24 +102,26 @@ def test_prefill_image_counter_reuses_storage_and_preserves_request(
 
 
 @pytest.mark.parametrize("dflash", [False, True])
-@pytest.mark.parametrize("draft_error", [None, QaicCompilationComplete, ValueError])
-def test_compile_only_builds_draft_before_exiting(monkeypatch, dflash, draft_error):
+def test_compile_only_exits_without_loading_dflash_draft(monkeypatch, dflash):
     from vllm_qaic.model_loader import qaic
     from vllm_qaic.worker import model_runner
 
-    load = Mock(side_effect=QaicCompilationComplete())
+    error = QaicCompilationComplete()
+    load = Mock(side_effect=error)
     monkeypatch.setattr(qaic, "load_qaic_model", load)
     monkeypatch.setattr(
         model_runner, "set_current_vllm_config", lambda _: nullcontext()
     )
     draft = SimpleNamespace(
         tlm_prefill_seq_len=16,
-        load_model=Mock(side_effect=draft_error),
+        load_model=Mock(),
     )
     runner = SimpleNamespace(
         model_config=SimpleNamespace(model="target"),
         vllm_config=SimpleNamespace(
-            additional_config={"override_qaic_config": {"prefill_seq_len": 128}}
+            additional_config={
+                "override_qaic_config": {"prefill_seq_len": 128, "compile_only": True}
+            }
         ),
         speculative_config=SimpleNamespace(
             use_dflash=lambda: dflash, uses_draft_model=lambda: False
@@ -128,21 +130,68 @@ def test_compile_only_builds_draft_before_exiting(monkeypatch, dflash, draft_err
         else None,
         drafter=draft,
         is_kv_producer=False,
+        is_kv_consumer=False,
         num_spec_tokens=15 if dflash else 0,
+        _setup_dflash_hidden_capture=Mock(),
     )
-    error = (
-        ValueError if dflash and draft_error is ValueError else QaicCompilationComplete
-    )
-    with pytest.raises(error):
+    with pytest.raises(QaicCompilationComplete) as caught:
         QaicModelRunnerAoT.load_model(runner)
+    assert caught.value is error
     load.assert_called_once_with(
         runner.vllm_config,
         "target" if dflash else "default",
-        raise_on_compile_complete=not dflash,
+        raise_on_compile_complete=True,
     )
     assert not hasattr(runner, "model")
-    assert draft.load_model.call_count == int(dflash)
-    assert draft.tlm_prefill_seq_len == (128 if dflash else 16)
+    draft.load_model.assert_not_called()
+    assert draft.tlm_prefill_seq_len == 16
+    runner._setup_dflash_hidden_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("prefill_seq_len", [16, 128])
+def test_normal_dflash_loads_target_then_draft(monkeypatch, prefill_seq_len):
+    from vllm_qaic.model_loader import qaic
+    from vllm_qaic.worker import model_runner
+
+    model = SimpleNamespace(
+        decode_ks=[15],
+        disagg_serving_en=False,
+        prefill_seq_len=prefill_seq_len,
+    )
+    calls = Mock()
+    calls.target.return_value = model
+    monkeypatch.setattr(qaic, "load_qaic_model", calls.target)
+    monkeypatch.setattr(
+        model_runner, "set_current_vllm_config", lambda _: nullcontext()
+    )
+    draft = SimpleNamespace(tlm_prefill_seq_len=0, load_model=calls.draft)
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(model="target"),
+        vllm_config=SimpleNamespace(kv_transfer_config=None),
+        speculative_config=SimpleNamespace(
+            use_dflash=lambda: True, uses_draft_model=lambda: False
+        ),
+        drafter=draft,
+        num_spec_tokens=15,
+        is_kv_consumer=False,
+        lora_config=None,
+        _setup_dflash_hidden_capture=calls.hidden_capture,
+    )
+
+    def load_draft():
+        assert runner.model is model
+        assert draft.tlm_prefill_seq_len == prefill_seq_len
+
+    calls.draft.side_effect = load_draft
+    QaicModelRunnerAoT.load_model(runner)
+
+    assert calls.mock_calls == [
+        call.target(runner.vllm_config, "target", raise_on_compile_complete=True),
+        call.draft(),
+        call.hidden_capture(),
+    ]
+    assert runner.decode_ks == [15]
+    assert runner.active_k == 15
 
 
 @pytest.mark.parametrize(

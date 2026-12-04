@@ -577,13 +577,11 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 "draft_override_qaic_config"
             )
             if _draft_override is not None:
-                # Draft overrides replace target options; preserve compile-only mode
-                # without modifying the caller's draft config.
-                _draft_override = _draft_override.copy()
-                if (
+                if self.is_kv_consumer and (
                     self.vllm_config.additional_config.get("override_qaic_config") or {}
                 ).get("compile_only"):
-                    _draft_override["compile_only"] = True
+                    # qaic-disagg compiles both QPCs before starting decode.
+                    _draft_override = {**_draft_override, "compile_only": True}
                 # Give the draft model its own additional_config dict; cannot mutate
                 # the shared parent dict.
                 draft_vllm_config = config_replace(
@@ -2206,37 +2204,29 @@ class QaicModelRunnerAoT(GPUModelRunner):
     def load_model(self, *args, **kwargs) -> None:
         logger.info("Starting to load model %s...", self.model_config.model)
         time_before_load = time.perf_counter()
-        from vllm_qaic.model_loader.qaic import QaicCompilationComplete, load_qaic_model
+        from vllm_qaic.model_loader.qaic import load_qaic_model
 
         spec = self.speculative_config
         is_dflash = spec is not None and spec.use_dflash()
         _has_draft_model = (
             spec is not None
-            and (spec.uses_draft_model() or is_dflash)
+            and (spec.uses_draft_model() or (is_dflash and self.is_kv_consumer))
             and self.drafter is not None
         )
         with set_current_vllm_config(self.vllm_config):
             speculative_model_type = "default"
             if self.num_spec_tokens:
                 speculative_model_type = "target"
-            try:
-                self.model: nn.Module = load_qaic_model(
-                    self.vllm_config,
-                    speculative_model_type,
-                    raise_on_compile_complete=not _has_draft_model,
-                )
-            except QaicCompilationComplete:
-                # Standalone compile-only runs also need both TLM and DLM QPCs.
-                # Finish the draft before propagating the target's early exit.
-                if is_dflash and self.drafter is not None and not self.is_kv_producer:
-                    target_config = self.vllm_config.additional_config[
-                        "override_qaic_config"
-                    ]
-                    self.drafter.tlm_prefill_seq_len = int(
-                        target_config["prefill_seq_len"]
-                    )
-                    self.drafter.load_model()
-                raise
+            # When a draft model is present, defer the compile-only early
+            # exit until the drafter has also compiled (see
+            # QaicDraftModelProposer.load_model() below) -- otherwise the
+            # process exits after the target compiles and the draft's QPC
+            # never gets built.
+            self.model: nn.Module = load_qaic_model(
+                self.vllm_config,
+                speculative_model_type,
+                raise_on_compile_complete=not _has_draft_model,
+            )
             # Sync decode_ks from the loaded model: _decode_ks_from_session()
             # corrects it to the QPC's actual specializations (e.g. [0] for a
             # seq_len=1-only QPC, or [0, K] for a multi-spec QPC).  Without this
@@ -2287,7 +2277,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 "QaicLMCacheConnectorV1 currently does not support"
                 " models with hybrid KV cache"
             )
-        if _has_draft_model and self.drafter is not None:
+        if (_has_draft_model or is_dflash) and self.drafter is not None:
             if is_dflash:
                 # Size the DLM's context chunks from the target prefill width.
                 self.drafter.tlm_prefill_seq_len = self.model.prefill_seq_len
