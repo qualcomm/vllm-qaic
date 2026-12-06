@@ -7,6 +7,7 @@
 
 import json
 import os
+import regex as re
 import threading
 import time
 from collections import deque
@@ -2078,7 +2079,7 @@ single_qpc_config = {
     "qpc_path": os.environ.get("VLLM_QAIC_QPC_PATH", None),
     "mos": os.environ.get("VLLM_QAIC_MOS", None),
     "aic_enable_depth_first": os.environ.get("VLLM_QAIC_DFS_EN", None),
-    "device_group": os.environ.get(current_platform.device_control_env_var, None),
+    "device_group": os.environ.get("VLLM_QAIC_QID", None),
     "num_cores": os.environ.get("VLLM_QAIC_NUM_CORES", None),
     "compiler_args": os.environ.get("VLLM_QAIC_COMPILER_ARGS", None),
 }
@@ -2434,6 +2435,21 @@ def _get_qaic_compile_config(
     cfg.pop("weight_free", None)
     # update through environment variable
     cfg.update(_clean_config(QAIC_DEVICE_CONFIG[speculative_model_type]))
+    # QAIC_VISIBLE_DEVICES selects the devices qaicrt sees and renumbers them
+    # from 0, so device_group (from additional_config, VLLM_QAIC_QID or
+    # VLLM_QAIC_SPEC_{DRAFT,TARGET}_QID) holds QIDs in that renumbered space.
+    # Only validate it here; QAIC_VISIBLE_DEVICES never sets device_group.
+    visible = os.environ.get(current_platform.device_control_env_var, "")
+    num_visible = len(re.findall(r"\d+", visible))
+    if num_visible and cfg["device_group"] is not None:
+        invalid = [q for q in cfg["device_group"] if q not in range(num_visible)]
+        if invalid:
+            raise ValueError(
+                f"device_group {cfg['device_group']} has QIDs {invalid} outside "
+                f"the {num_visible} devices in "
+                f"{current_platform.device_control_env_var}={visible}. QIDs are "
+                f"renumbered from 0 within that list, so use 0..{num_visible - 1}."
+            )
     if speculative_model_type == "draft":
         # The draft model is never disaggregated: it always runs its own
         # prefill inline (see qaic_draft_model.py's propose()), so it needs
