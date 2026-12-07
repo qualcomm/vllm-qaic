@@ -26,7 +26,7 @@ from transformers import PretrainedConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm_qaic.logger import init_logger
-from vllm_qaic.utils.qaic_utils import KVCacheKind
+from vllm_qaic.utils.qaic_utils import KVCacheTransformation
 from vllm.model_executor.layers.pooler.common import ClassifierFn
 from vllm.model_executor.layers.pooler.seqwise import (
     SequencePoolingFn,
@@ -49,7 +49,11 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
 from vllm_qaic.platform import AIC_HW_VERSION_AI200
-from vllm_qaic.utils.qaic_utils import _clean_config, compute_max_decode_tokens
+from vllm_qaic.utils.qaic_utils import (
+    _clean_config,
+    compute_max_decode_tokens,
+    log_kv_buffer,
+)
 
 
 logger = init_logger(__name__)
@@ -539,8 +543,12 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             stages=self.stages,
             cluster_id=cluster_id,
             use_async_scheduling=self.use_async_scheduling,
+            model_type=getattr(getattr(self, "config", None), "model_type", None),
             model_arch_hf=getattr(self, "model_arch_hf", None),
             model_layer_types=getattr(self, "model_layer_types", None),
+            native_kv_heads=getattr(self, "native_kv_heads", 1),
+            index_block_size=getattr(self, "index_block_size", None),
+            sliding_window=getattr(self, "sliding_window", None),
         )
 
         # ODS QPCs do not expose logits; use a dummy 3D shape for bookkeeping.
@@ -686,15 +694,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         if self.session.cluster_id == "prefill":
             return self.kv_cache_info
         native_info = []
-        for kv_shape, kv_type, kv_size, info in self.kv_cache_info:
-            if info.transform_category is None and not self.session._is_deepseek_v4:
-                native_info.append((kv_shape, kv_type, kv_size, info))
-                continue
-            native_shape = info.native_shape(
-                kv_shape,
-                self.native_kv_heads,
-                sliding_window=self.sliding_window,
-            )
+        for kv_shape, kv_type, _, info in self.kv_cache_info:
+            native_shape = info.native_shape(kv_shape)
             native_size = int(np.prod(native_shape)) * np.dtype(kv_type).itemsize
             native_info.append((native_shape, kv_type, native_size, info))
         return native_info
@@ -736,20 +737,20 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     buf = kv_caches[bidx][buff_idx]
                     kv_kind = getattr(info, "kv_kind", info)
                     target_heads = kv_shape[1]
-                    if getattr(info, "transform_category", None) is not None:
-                        if self.session._is_minimax_m3 and kv_kind == KVCacheKind.INDEX:
-                            assert self.index_block_size is not None, (
-                                "index_block_size required for INDEX KV resharding"
-                            )
-                            index_block_size = self.index_block_size
-                        else:
-                            index_block_size = 1
-                        transformed = info.transform(buf, kv_shape, index_block_size)
-                        resharded = (
-                            resharded
-                            or transformed.shape != buf.shape
-                            or info.transform_category == "T4"
-                        )
+                    binding_name = self.session.decode_buff_map[buff_idx][0]
+                    log_kv_buffer(
+                        "decode-received",
+                        binding_name,
+                        buf,
+                        buffer_index=buff_idx,
+                        batch_index=int(bidx),
+                        qpc_shape=kv_shape,
+                        kind=kv_kind.value,
+                        transform=info.transformation.value,
+                    )
+                    if info.transformation != KVCacheTransformation.T0:
+                        transformed = info.apply(buf, kv_shape)
+                        resharded = resharded or transformed.shape != buf.shape
                         kv_caches[bidx][buff_idx] = transformed
                     elif (
                         not self.session._is_deepseek_v4
@@ -763,6 +764,14 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         kv_caches[bidx][buff_idx] = np.broadcast_to(
                             buf, (buf.shape[0], target_heads) + buf.shape[2:]
                         )
+                    log_kv_buffer(
+                        "decode-transformed",
+                        binding_name,
+                        kv_caches[bidx][buff_idx],
+                        buffer_index=buff_idx,
+                        batch_index=int(bidx),
+                        qpc_shape=kv_shape,
+                    )
 
                 # Update kv cache setDataWith
                 slicing_spec_handle = None

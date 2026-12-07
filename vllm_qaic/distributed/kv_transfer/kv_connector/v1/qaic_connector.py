@@ -49,7 +49,12 @@ from qaic_disagg.kv_handoff.protocol import (
     QaicKvHandOffPutReq,
     QaicKvHandOffReqType,
 )
-from vllm_qaic.utils.qaic_utils import KVCacheInfo, KVCacheKind, KVGranularity
+from vllm_qaic.utils.qaic_utils import (
+    KVCacheInfo,
+    KVCacheKind,
+    KVGranularity,
+    log_kv_buffer,
+)
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -169,7 +174,7 @@ class ShmBuffer:
         # kv_cache_info contains (shape, dtype, bytes, layout metadata).
         for info in kv_cache_info:
             kv_shape, kv_type, _ = info[:3]
-            kv_info = info[3] if len(info) > 3 else KVCacheKind.FA
+            kv_info = info[3] if len(info) > 3 else None
             _kv_shape = self._get_kv_shape(
                 use_full_kv_transfer,
                 kv_shape,
@@ -230,7 +235,7 @@ class ShmBuffer:
         # create list of numpy arrays
         for i, info in enumerate(self.kv_cache_info):
             kv_shape, kv_type, _ = info[:3]
-            kv_info = info[3] if len(info) > 3 else KVCacheKind.FA
+            kv_info = info[3] if len(info) > 3 else None
 
             with self.get_data(i) as buff:
                 _kv_shape = self._get_kv_shape(
@@ -249,16 +254,18 @@ class ShmBuffer:
         use_full_kv_transfer: bool,
         kv_shape: tuple,
         num_tokens: int,
-        kv_info: KVCacheInfo | KVCacheKind,
+        kv_info: KVCacheInfo | KVCacheKind | None,
         preserve_shape: bool = False,
     ) -> tuple:
         if preserve_shape:
             # EC embeddings are fixed-size per image; dim0 is NOT a batch dim
             # (e.g. (num_vision_tokens, hidden)). Preserve the shape verbatim.
             return tuple(kv_shape)
+        if kv_info is None:
+            return (1,) + kv_shape[1:]
+        kv_kind = kv_info.kv_kind if isinstance(kv_info, KVCacheInfo) else kv_info
         granularity = kv_info.granularity
         if not use_full_kv_transfer and granularity == KVGranularity.PARTIAL:
-            kv_kind = kv_info.kv_kind if isinstance(kv_info, KVCacheInfo) else kv_info
             ratio = kv_kind.compression_ratio
             if len(kv_shape) > 3:
                 seq_len = min(-(-num_tokens // ratio), kv_shape[2])
@@ -593,6 +600,24 @@ class QaicConnector(KVConnectorBase_V1):
                     name=kv_shm_buff_name,
                 )
                 request.kv_handoff_metadata = [kv_storage_shm_name]
+                logger.info(
+                    "KV SHM stage=%s hash=%s block_id=%s shm=%s tokens=%s",
+                    "prefill-allocate" if self.is_producer else "decode-open",
+                    request.token_hash,
+                    request.block_id,
+                    kv_storage_shm_name,
+                    len(request.token_ids),
+                )
+                if not self.is_producer:
+                    for buffer_index, buffer in enumerate(kv_buff):
+                        log_kv_buffer(
+                            "decode-shm",
+                            f"buffer[{buffer_index}]",
+                            buffer,
+                            shm=kv_storage_shm_name,
+                            token_hash=request.token_hash,
+                            batch_index=request.block_id - 1,
+                        )
                 if self.kv_caches[request.block_id - 1]:
                     logger.warning(
                         "Overwriting KV cache for running request at"
@@ -649,6 +674,18 @@ class QaicConnector(KVConnectorBase_V1):
 
         assert isinstance(connector_metadata, QaicConnectorMetadata)
         for request in connector_metadata.requests:
+            if self.is_producer and request.is_store and request.block_id is not None:
+                for buffer_index, buffer in enumerate(
+                    self.kv_caches[request.block_id - 1]
+                ):
+                    log_kv_buffer(
+                        "prefill-ready",
+                        f"buffer[{buffer_index}]",
+                        buffer,
+                        shm=request.kv_handoff_metadata,
+                        token_hash=request.token_hash,
+                        batch_index=request.block_id - 1,
+                    )
             # Partial prefill are not expected to have kv_handoff_metadata
             if request.kv_handoff_metadata:
                 assert request.block_id is not None
