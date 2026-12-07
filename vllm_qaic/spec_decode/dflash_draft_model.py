@@ -477,17 +477,15 @@ class QaicDFlashProposer:
                 continue
 
             if st.candidates_from_prefill:
+                # Prefill already wrote through P-1. This step only samples the
+                # seed at P; its hidden state is not available until next decode.
+                st.candidates_from_prefill = False
                 if commit:
-                    # Gate open: serve prefill-computed drafts once, then decode.
-                    st.candidates_from_prefill = False
                     assert st.dlm_candidates is not None
                     draft_token_ids[i] = st.dlm_candidates[1:].tolist()
-                    continue
-                # Gate closed: can't serve cached drafts; discard them and fall
-                # through to the discarded-decode path so the DLM KV (and
-                # position_counter) keeps tracking the TLM instead of freezing.
-                st.candidates_from_prefill = False
-                st.dlm_candidates = None
+                else:
+                    st.dlm_candidates = None
+                continue
 
             n_advanced = len(accepted_seq)
             new_tlm_token = int(accepted_seq[-1])
