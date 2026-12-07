@@ -49,11 +49,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
 from vllm_qaic.platform import AIC_HW_VERSION_AI200
-from vllm_qaic.utils.qaic_utils import (
-    _clean_config,
-    compute_max_decode_tokens,
-    log_kv_buffer,
-)
+from vllm_qaic.utils.qaic_utils import _clean_config, compute_max_decode_tokens
 
 
 logger = init_logger(__name__)
@@ -735,19 +731,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 resharded = False
                 for buff_idx, (kv_shape, _, _, info) in enumerate(self.kv_cache_info):
                     buf = kv_caches[bidx][buff_idx]
-                    kv_kind = getattr(info, "kv_kind", info)
                     target_heads = kv_shape[1]
-                    binding_name = self.session.decode_buff_map[buff_idx][0]
-                    log_kv_buffer(
-                        "decode-received",
-                        binding_name,
-                        buf,
-                        buffer_index=buff_idx,
-                        batch_index=int(bidx),
-                        qpc_shape=kv_shape,
-                        kind=kv_kind.value,
-                        transform=info.transformation.value,
-                    )
                     if info.transformation != KVCacheTransformation.T0:
                         transformed = info.apply(buf, kv_shape)
                         resharded = resharded or transformed.shape != buf.shape
@@ -764,14 +748,6 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         kv_caches[bidx][buff_idx] = np.broadcast_to(
                             buf, (buf.shape[0], target_heads) + buf.shape[2:]
                         )
-                    log_kv_buffer(
-                        "decode-transformed",
-                        binding_name,
-                        kv_caches[bidx][buff_idx],
-                        buffer_index=buff_idx,
-                        batch_index=int(bidx),
-                        qpc_shape=kv_shape,
-                    )
 
                 # Update kv cache setDataWith
                 slicing_spec_handle = None

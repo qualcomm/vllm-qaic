@@ -5,8 +5,6 @@
 
 """Shared QAIC utilities used across vLLM"""
 
-import logging
-import zlib
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -20,26 +18,6 @@ if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
 
 logger = init_logger(__name__)
-
-
-def log_kv_buffer(stage: str, name: str, buffer: np.ndarray, **metadata: Any) -> None:
-    """Fingerprint raw storage only; BF16 views must not be treated as FP16."""
-    if not logger.isEnabledFor(logging.INFO):
-        return
-    raw = np.ascontiguousarray(buffer).view(np.uint8).reshape(-1)
-    logger.info(
-        "KV trace stage=%s name=%s metadata=%s shape=%s dtype=%s bytes=%s "
-        "crc32=%08x nonzero_bytes=%s first_bytes=%s",
-        stage,
-        name,
-        metadata,
-        buffer.shape,
-        buffer.dtype,
-        buffer.nbytes,
-        zlib.crc32(raw),
-        int(np.count_nonzero(raw)),
-        raw[:16].tolist(),
-    )
 
 
 class KVGranularity(Enum):

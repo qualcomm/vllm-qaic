@@ -49,12 +49,7 @@ from qaic_disagg.kv_handoff.protocol import (
     QaicKvHandOffPutReq,
     QaicKvHandOffReqType,
 )
-from vllm_qaic.utils.qaic_utils import (
-    KVCacheInfo,
-    KVCacheKind,
-    KVGranularity,
-    log_kv_buffer,
-)
+from vllm_qaic.utils.qaic_utils import KVCacheInfo, KVCacheKind, KVGranularity
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -600,24 +595,6 @@ class QaicConnector(KVConnectorBase_V1):
                     name=kv_shm_buff_name,
                 )
                 request.kv_handoff_metadata = [kv_storage_shm_name]
-                logger.info(
-                    "KV SHM stage=%s hash=%s block_id=%s shm=%s tokens=%s",
-                    "prefill-allocate" if self.is_producer else "decode-open",
-                    request.token_hash,
-                    request.block_id,
-                    kv_storage_shm_name,
-                    len(request.token_ids),
-                )
-                if not self.is_producer:
-                    for buffer_index, buffer in enumerate(kv_buff):
-                        log_kv_buffer(
-                            "decode-shm",
-                            f"buffer[{buffer_index}]",
-                            buffer,
-                            shm=kv_storage_shm_name,
-                            token_hash=request.token_hash,
-                            batch_index=request.block_id - 1,
-                        )
                 if self.kv_caches[request.block_id - 1]:
                     logger.warning(
                         "Overwriting KV cache for running request at"
@@ -674,18 +651,6 @@ class QaicConnector(KVConnectorBase_V1):
 
         assert isinstance(connector_metadata, QaicConnectorMetadata)
         for request in connector_metadata.requests:
-            if self.is_producer and request.is_store and request.block_id is not None:
-                for buffer_index, buffer in enumerate(
-                    self.kv_caches[request.block_id - 1]
-                ):
-                    log_kv_buffer(
-                        "prefill-ready",
-                        f"buffer[{buffer_index}]",
-                        buffer,
-                        shm=request.kv_handoff_metadata,
-                        token_hash=request.token_hash,
-                        batch_index=request.block_id - 1,
-                    )
             # Partial prefill are not expected to have kv_handoff_metadata
             if request.kv_handoff_metadata:
                 assert request.block_id is not None

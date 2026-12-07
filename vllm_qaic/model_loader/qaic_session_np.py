@@ -4,7 +4,6 @@
 # ------------------------------------------------------------------
 
 import json
-import logging
 import os
 import sys
 from queue import Queue
@@ -14,11 +13,7 @@ import numpy as np
 import torch
 
 from vllm_qaic.logger import init_logger
-from vllm_qaic.utils.qaic_utils import (
-    KVCacheInfo,
-    KVGranularity,
-    log_kv_buffer,
-)
+from vllm_qaic.utils.qaic_utils import KVCacheInfo, KVGranularity
 
 try:
     import qaicrt
@@ -303,13 +298,6 @@ class QAICInferenceSession:
                     ),
                 )
             )
-        logger.info(
-            "KV binding order cluster=%s decode=%s prefill=%s descriptors=%s",
-            self.cluster_id,
-            self.decode_buff_map,
-            self.prefill_buff_map,
-            self.kv_cache_info,
-        )
         # Hybrid KV detected if more than one KV shape found
         _num_kv_cache_info = len(set(self.kv_cache_info))
         self.is_hybrid_kv = _num_kv_cache_info > 1
@@ -469,7 +457,6 @@ class QAICInferenceSession:
         return json.dumps(json_spec)
 
     def get_slicing_spec_handle(self, buffer_spec_json):
-        logger.info("KV slicing spec JSON: %s", buffer_spec_json)
         status, slicingSpecHandle = self.program.createSlicingSpecHandle(
             buffer_spec_json
         )
@@ -645,27 +632,6 @@ class QAICInferenceSession:
         index=0,
         slicing_spec_handle=None,
     ):
-        logger.info(
-            "KV DMA cluster=%s exec_obj=%s params=%s custom_spec=%s",
-            self.cluster_id,
-            index,
-            slicing_parameters,
-            slicing_spec_handle is not None,
-        )
-        if logger.isEnabledFor(logging.INFO):
-            for (name, binding_index), buffer in zip(
-                buff_map, kv_cache_buffers, strict=False
-            ):
-                log_kv_buffer(
-                    "dma-bind",
-                    name,
-                    buffer,
-                    cluster=self.cluster_id,
-                    exec_obj=index,
-                    qpc_shape=tuple(self.bindings[binding_index].dims),
-                    qpc_type=self.bindings[binding_index].type,
-                    params=slicing_parameters,
-                )
         return self._set_data_with_slices(
             kv_cache_buffers,
             slicing_parameters,
@@ -698,13 +664,6 @@ class QAICInferenceSession:
             if kv_kind.granularity == KVGranularity.PARTIAL:
                 ctx_axis = 2 if len(shape) >= 4 else 1
                 dim_specs[ctx_axis]["start"] = "ctx_start"
-            logger.info(
-                "KV DMA layout name=%s qpc_shape=%s buffer_shape=%s dims=%s",
-                name,
-                tuple(binding.dims),
-                shape,
-                dim_specs,
-            )
             buffer_specs.append(
                 {
                     "Name": name,
