@@ -44,6 +44,14 @@
 #       Need to add an additional QAIC‑supported CacheDtype: `mxint8`.
 #    How:
 #       Add the corresponding key/value to STR_DTYPE_TO_TORCH_DTYPE.
+#   2. vllm.utils.torch_utils.PIN_MEMORY / async_tensor_h2d
+#    Why:
+#       PIN_MEMORY only checks for WSL, so it is True on QAIC, which has no
+#       pin_memory allocator. async_tensor_h2d uses it as its default and
+#       crashes, e.g. when thinking_token_budget forces the end of reasoning.
+#    How:
+#       Set PIN_MEMORY to False and update the async_tensor_h2d default,
+#       which was bound at definition time.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
 # ** 4. File: patch_rejection_sampler.py **
