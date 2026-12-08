@@ -1405,7 +1405,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 axis=1
             )
             for row, count in enumerate(valid_counts):
-                if 0 < count < mdt:
+                if logits is not None and 0 < count < mdt:
                     logits[row, :count] = logits[row, -count:].copy()
             if dflash_decode_hidden_buf is not None:
                 # The drafter needs only the new block, not the commit prefix.

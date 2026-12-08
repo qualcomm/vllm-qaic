@@ -463,9 +463,10 @@ def test_vlm_rejects_multiple_prefill_lengths(length):
 @pytest.mark.parametrize("valid_tokens", [0, 1, 9, 16])
 @pytest.mark.parametrize("slot", [0, 2])
 @pytest.mark.parametrize("capture_hidden", [False, True])
+@pytest.mark.parametrize("capture_logits", [False, True])
 @pytest.mark.parametrize("has_num_logits_input", [False, True])
 def test_concatenated_decode_commits_prefix_and_returns_suffix(
-    accepted, valid_tokens, slot, capture_hidden, has_num_logits_input
+    accepted, valid_tokens, slot, capture_hidden, capture_logits, has_num_logits_input
 ):
     model = QaicMultiModal.__new__(QaicMultiModal)
     model.include_sampler = False
@@ -506,14 +507,15 @@ def test_concatenated_decode_commits_prefix_and_returns_suffix(
         inputs = model.session.np_run.call_args.args[0]
         inputs["tlm_hidden_states"][:, :16] = 1
         inputs["tlm_hidden_states"][:, 16:] = 2
-        inputs["logits"][:] = np.arange(16).reshape(1, 16, 1)
+        if capture_logits:
+            inputs["logits"][:] = np.arange(16).reshape(1, 16, 1)
 
     model.session = SimpleNamespace(
         input_names=["num_logits_to_keep"] if has_num_logits_input else [],
         np_run=Mock(return_value=17),
         complete_inf=Mock(side_effect=complete),
     )
-    logits = np.empty((1, 16, 32), dtype=np.float32)
+    logits = np.empty((1, 16, 32), dtype=np.float32) if capture_logits else None
     hidden = np.empty((1, 16, 8), dtype=np.float32) if capture_hidden else None
     batch_indices = np.array([slot])
     model._run_decode(
@@ -546,9 +548,11 @@ def test_concatenated_decode_commits_prefix_and_returns_suffix(
         assert inputs["num_logits_to_keep"].shape == (16, 1)
     if capture_hidden:
         assert np.all(hidden == 2)
-    np.testing.assert_array_equal(
-        logits[0, :valid_tokens, 0], np.arange(16 - valid_tokens, 16)
-    )
+    assert ("logits" in inputs) == capture_logits
+    if capture_logits:
+        np.testing.assert_array_equal(
+            logits[0, :valid_tokens, 0], np.arange(16 - valid_tokens, 16)
+        )
     batch_indices[:] = -1
     np.testing.assert_array_equal(model._dflash_decode_slots, [slot])
     model.queue_dflash_prefix([list(range(valid_tokens))])
