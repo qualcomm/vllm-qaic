@@ -4,8 +4,9 @@
 # ------------------------------------------------------------------
 """Non-streaming DFlash/DFlash2 disaggregation for text and vision-language models.
 
-Requires qaic_disagg with speculative decoding support. Prompt features travel
-with the completed target KV handoff; DLM prefill runs on the decode side.
+Requires qaic_disagg with speculative decoding support. Supported targets build
+draft prompt KV in the target prefill graph by default. Use --no-dflash-context-kv
+to transfer prompt features and run DLM prefill on the decode side instead.
 DFlash2 uses argmax drafting, without candidate-selector rescoring.
 Omit QPC paths to use QEfficient's compile cache or compile missing configurations.
 Additional arguments are forwarded to the existing qaic_disagg launcher.
@@ -21,6 +22,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
     parser.add_argument("--draft-model", default="z-lab/Qwen3-8B-DFlash-b16")
+    parser.add_argument(
+        "--dflash-context-kv",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Compute draft prompt KV in the target prefill QPC "
+            "(default for supported targets)."
+        ),
+    )
     parser.add_argument("--prefill-devices", default="0,1,2,3")
     parser.add_argument("--decode-devices", default="4,5,6,7")
     parser.add_argument("--dlm-devices", default="8,9,10,11")
@@ -61,6 +71,12 @@ def main() -> None:
     parser.add_argument(
         "--mxint8-kv-cache", action=argparse.BooleanOptionalAction, default=True
     )
+    parser.add_argument(
+        "--prefill-mxint8-mdp-io",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Producer inter-device compression override; existing QPCs must match.",
+    )
     parser.add_argument("--aic-enable-depth-first", action="store_true")
     args, launcher_args = parser.parse_known_args()
 
@@ -69,6 +85,19 @@ def main() -> None:
     target = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
     config = AutoConfig.from_pretrained(args.draft_model, trust_remote_code=True)
     is_dflash2 = "DFlash2DraftModel" in (getattr(config, "architectures", None) or [])
+    supports_context_kv = target.model_type in {
+        "qwen3",
+        "llama",
+        "qwen3_5",
+        "qwen3_5_moe",
+    }
+    if args.dflash_context_kv is None:
+        args.dflash_context_kv = supports_context_kv
+    if args.dflash_context_kv and not supports_context_kv:
+        parser.error(
+            "Context-KV requires DFlash/DFlash2 with a Qwen3, Llama, "
+            "or Qwen3.5 dense/MoE target."
+        )
     if args.enable_thinking is None:
         args.enable_thinking = (
             target.model_type in {"qwen3_5", "qwen3_5_moe"} and not is_dflash2
@@ -102,6 +131,10 @@ def main() -> None:
         "mos": 1,
     }
     prefill, decode, draft = (dict(common) for _ in range(3))
+    if args.prefill_mxint8_mdp_io is None and args.dflash_context_kv:
+        args.prefill_mxint8_mdp_io = False
+    if args.prefill_mxint8_mdp_io is not None:
+        prefill["allow_mxint8_mdp_io"] = args.prefill_mxint8_mdp_io
     for cfg in (prefill, decode):
         cfg["num_cores"] = args.tlm_cores or args.cores
     draft["num_cores"] = args.dlm_cores or args.cores
@@ -125,6 +158,10 @@ def main() -> None:
         if path:
             cfg["qpc_path"] = path
     draft.update(device_group=groups[2], prefill_seq_len=block_size)
+    if args.dflash_context_kv:
+        for cfg in (prefill, decode):
+            cfg["qaic_config"] = {"dflash_context_kv": True}
+        draft["qaic_config"] = {"dflash_target_seq_len": block_size}
     speculative = {
         "method": "dflash",
         "model": args.draft_model,
@@ -149,7 +186,7 @@ def main() -> None:
         "kv-cache-dtype": "mxint8" if args.mxint8_kv_cache else "auto",
         "prefill-override-qaic-config": json.dumps(prefill),
         "decode-override-qaic-config": json.dumps(decode),
-        # Prefill exports features; only decode loads the draft on its own devices.
+        # Prefill exports prompt state; only decode loads the full draft model.
         "speculative-config": json.dumps(speculative),
         "decode-speculative-config": json.dumps(
             {**speculative, "draft_override_qaic_config": draft}

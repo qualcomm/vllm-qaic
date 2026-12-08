@@ -718,6 +718,7 @@ class QAICInferenceSession:
         inputs: dict[str, Any],
         slicing_parameters: list[tuple[str, int]] | None = None,
         is_prefill=True,
+        kv_handoff: tuple[list[np.ndarray], int] | None = None,
     ) -> int:
         # Will block here if no more exec objects are ready
         logger.debug(
@@ -731,6 +732,14 @@ class QAICInferenceSession:
             assert self.decode_execObj_idx is not None
             exec_obj_idx = self.decode_execObj_idx
 
+        if kv_handoff is not None:
+            buffers, slot = kv_handoff
+            self.set_data_for_kv_handoff(
+                buffers,
+                [("batch_index", slot), ("ctx_start", 0)],
+                self.decode_buff_map,
+                exec_obj_idx,
+            )
         self._make_inputs_contiguous(inputs)
         # setdata with slices for each instance of the sliceddata
         slices_as_tuple_list = self.get_tuple_list_from_dict(inputs)

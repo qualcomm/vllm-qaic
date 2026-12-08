@@ -223,6 +223,9 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             raise ValueError("Qwen3.5 DFlash target QPC must expose cache_commit.")
         if self.default_mm_kwargs is None:
             raise ValueError("Qwen3.5 DFlash target QPC must expose image_idx.")
+        if self.disagg_producer_en and getattr(self, "dflash_context_kv", False):
+            self.default_mm_kwargs["cache_commit"] = np.ones((1,), dtype=np.int64)
+            return
         if self._prefill_hidden_scratch is None:
             raise ValueError("Qwen3.5 DFlash needs a prefill hidden-state buffer.")
         # This QPC retains one conv/recurrent state per request and layer, not

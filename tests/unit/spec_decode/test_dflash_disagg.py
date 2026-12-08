@@ -187,6 +187,59 @@ def test_hybrid_pipeline_leaves_final_token_for_consumer(
     assert not pending and available.qsize() == 2
 
 
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("length", [1, 4, 5, 10, 17])
+def test_context_pipeline_transfers_all_caches_without_hidden_buffers(
+    pipeline, hybrid, length
+):
+    model, handoffs, pending, available = pipeline
+    model.dflash_context_kv = True
+    model.dflash_hybrid = hybrid
+    model._prefill_hidden_scratch = None
+    model.session.output_names = ["logits"]
+    positions = []
+
+    def submit(inputs, last_chunk, kv_cache_buffers):
+        assert "hidden_states" not in inputs
+        index = available.get_nowait()
+        pending[index] = inputs
+        positions.extend(inputs["position_ids"].reshape(-1).tolist())
+        if last_chunk:
+            handoffs.append(kv_cache_buffers)
+        return index
+
+    def complete(index, is_prefill):
+        assert is_prefill
+        inputs = pending.pop(index)
+        inputs["logits"][:] = 1
+        available.put(index)
+
+    model.session.np_run_pipeline = submit
+    model.session.complete_inf = complete
+    model.is_pooling_model = False
+    model._run_pipeline_prefill = MethodType(QaicCausalLM._run_pipeline_prefill, model)
+    caches = [np.zeros((1, 2, length, 8), dtype=np.float32) for _ in range(6)]
+    # A context producer has no decode-prefix buffers, including for hybrid targets.
+    assert not hasattr(model, "_dflash_prefix_positions")
+    QaicCausalLM.forward(
+        model,
+        np.arange(length),
+        np.arange(length),
+        np.array([0]),
+        is_prompt=True,
+        prefill_cum_sum=np.array([length]),
+        kv_caches=[caches],
+        prefill_is_partial=[False],
+        logits=np.empty((1, 1, 2)),
+        num_prompt_tokens_prefill=np.array([length]),
+    )
+    assert len(handoffs) == 1 and handoffs[0] is caches
+    assert [p for p in positions if p >= 0] == list(range(length - int(hybrid)))
+    assert not model._dflash_prefill_hidden and not model._dflash_pipeline_pending
+    assert all(set(buffers) == {"logits"} for buffers in model._dflash_pipeline_buffers)
+    assert not pending and available.qsize() == 2
+
+
 def test_image_cursor_inputs_and_outputs_owned_per_pipeline_chunk(pipeline):
     model, _, _, _ = pipeline
     model.config.image_token_id = 999
@@ -983,8 +1036,9 @@ def test_compile_preserves_dflash_features_and_launcher_io(
 @pytest.mark.parametrize("thinking", [None, False, True])
 @pytest.mark.parametrize("reuse", [False, True])
 @pytest.mark.parametrize("dflash2", [False, True])
+@pytest.mark.parametrize("context_kv", [None, False, True])
 def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
-    monkeypatch, model_type, thinking, reuse, dflash2
+    monkeypatch, model_type, thinking, reuse, dflash2, context_kv
 ):
     launcher = pytest.importorskip("qaic_disagg.__main__")
     from qaic_disagg.utils import run_args_vllm_serve
@@ -1008,6 +1062,8 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
     ]
     if thinking is not None:
         argv += ["--enable-thinking" if thinking else "--disable-thinking"]
+    if context_kv is not None:
+        argv += ["--dflash-context-kv" if context_kv else "--no-dflash-context-kv"]
     if reuse:
         argv += [
             "--prefill-qpc",
@@ -1070,6 +1126,9 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
         )
         if role != "encode":
             assert override["skip_vision"]
+            assert override.get("qaic_config", {}).get("dflash_context_kv", False) == (
+                context_kv is not False
+            )
             assert override["pretrained_extra_args"] == {"continuous_batching": False}
             spec = json.loads(command[command.index("--speculative-config") + 1])
             assert spec == {
@@ -1082,8 +1141,93 @@ def test_vlm_example_forwards_vision_and_separate_dlm_prefill(
             assert draft["num_cores"] == 4
             assert draft["prefill_seq_len"] == (8 if dflash2 else 16)
             assert draft["device_group"] == [8, 9, 10, 11]
+            assert draft.get("qaic_config", {}).get("dflash_target_seq_len") == (
+                (8 if dflash2 else 16) if context_kv is not False else None
+            )
         else:
             assert "draft_override_qaic_config" not in extra
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("context_kv", [False, True])
+@pytest.mark.parametrize("mdp", [None, False, True])
+def test_example_mdp_override_is_prefill_only(monkeypatch, model_type, context_kv, mdp):
+    from transformers import AutoConfig
+
+    script = Path(__file__).resolve().parents[3] / "examples/qaic_spd_dflash_disagg.py"
+    argv = [str(script), "--model", "target", "--draft-model", "draft"]
+    argv.append("--dflash-context-kv" if context_kv else "--no-dflash-context-kv")
+    if mdp is not None:
+        argv.append("--prefill-mxint8-mdp-io" if mdp else "--no-prefill-mxint8-mdp-io")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda name, **kw: SimpleNamespace(model_type=model_type)
+        if name == "target"
+        else SimpleNamespace(architectures=["DFlashDraftModel"], block_size=16),
+    )
+    launch = Mock()
+    monkeypatch.setattr("os.execv", launch)
+    runpy.run_path(str(script), run_name="__main__")
+    command = launch.call_args.args[1]
+    prefill = json.loads(command[command.index("--prefill-override-qaic-config") + 1])
+    decode = json.loads(command[command.index("--decode-override-qaic-config") + 1])
+    spec = json.loads(command[command.index("--decode-speculative-config") + 1])
+    draft = spec["draft_override_qaic_config"]
+    assert ("allow_mxint8_mdp_io" in prefill) == (mdp is not None or context_kv)
+    assert prefill.get("allow_mxint8_mdp_io") is (
+        False if mdp is None and context_kv else mdp
+    )
+    assert "allow_mxint8_mdp_io" not in decode
+    assert "allow_mxint8_mdp_io" not in draft
+    for config in (prefill, decode, draft):
+        assert config["mxint8_kv_cache"] is True
+        assert config["mxfp6_matmul"] is True
+
+
+@pytest.mark.parametrize(
+    "model_type", ["qwen3", "llama", "qwen3_5", "qwen3_5_moe", "qwen3_vl", "gemma4"]
+)
+@pytest.mark.parametrize("context_kv", [None, False, True])
+@pytest.mark.parametrize("dflash2", [False, True])
+def test_example_context_default_preserves_unsupported_targets(
+    monkeypatch, model_type, context_kv, dflash2
+):
+    from transformers import AutoConfig
+
+    script = Path(__file__).resolve().parents[3] / "examples/qaic_spd_dflash_disagg.py"
+    argv = [str(script), "--model", "target", "--draft-model", "draft"]
+    if context_kv is not None:
+        argv.append("--dflash-context-kv" if context_kv else "--no-dflash-context-kv")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda name, **kw: SimpleNamespace(model_type=model_type)
+        if name == "target"
+        else SimpleNamespace(
+            architectures=["DFlash2DraftModel" if dflash2 else "DFlashDraftModel"],
+            block_size=8,
+        ),
+    )
+    launch = Mock()
+    monkeypatch.setattr("os.execv", launch)
+    supported = model_type in {"qwen3", "llama", "qwen3_5", "qwen3_5_moe"}
+    if context_kv and not supported:
+        with pytest.raises(SystemExit, match="2"):
+            runpy.run_path(str(script), run_name="__main__")
+        launch.assert_not_called()
+        return
+    runpy.run_path(str(script), run_name="__main__")
+    command = launch.call_args.args[1]
+    for role in ("prefill", "decode"):
+        options = json.loads(
+            command[command.index(f"--{role}-override-qaic-config") + 1]
+        )
+        assert options.get("qaic_config", {}).get("dflash_context_kv", False) == (
+            supported if context_kv is None else context_kv
+        )
 
 
 def test_disagg_example_supports_dflash2_without_vision(monkeypatch):

@@ -221,6 +221,16 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         self.dflash_disagg = _method == "dflash" and bool(
             vllm_config.kv_transfer_config
         )
+        self.dflash_context_kv = self.dflash_disagg and bool(
+            (override_qaic_config.get("qaic_config") or {}).get("dflash_context_kv")
+        )
+        if self.dflash_context_kv:
+            self._context_target_cache_count = (
+                2 * config.get_text_config().num_hidden_layers
+            )
+            draft_config = vllm_config.speculative_config.draft_model_config.hf_config
+            self._context_draft_heads = draft_config.num_key_value_heads
+            self._context_draft_cache_count = 2 * draft_config.num_hidden_layers
         self._dflash_pipeline_buffers: list[dict[str, np.ndarray]] = []
         self._dflash_pipeline_pending: dict[int, tuple] = {}
         self._dflash_prefill_hidden: dict[int, np.ndarray] = {}
@@ -300,7 +310,13 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         prefill_output_offset: int = 0,  # First prefill row after decode rows.
         penalty_token_ids: list[tuple[list[int], list[int]]] | None = None,
     ) -> Queue | None:
-        if is_prompt and getattr(self, "dflash_hybrid", False):
+        if (
+            is_prompt
+            and getattr(self, "dflash_hybrid", False)
+            and not (
+                getattr(self, "dflash_context_kv", False) and self.disagg_producer_en
+            )
+        ):
             # A new prompt must not inherit a pending prefix from a reused cache slot.
             self._dflash_prefix_positions[:, batch_indices] = -1
             self._dflash_decode_slots = None
@@ -572,6 +588,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
         e = time.perf_counter() - s
         logger.info("Successfully loaded QPC in %s secs", e)
+        if getattr(self, "dflash_context_kv", False):
+            self._validate_context_kv_bindings()
 
         # Bind exported hidden states even when no caller consumes them,
         # including warm-up runs. The output name depends on the QPC.
@@ -709,6 +727,23 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         # [(kv_shape, kv_type, kv_size, kv_kind)]
         return self.session.kv_cache_info
 
+    def _validate_context_kv_bindings(self) -> None:
+        if not getattr(self, "dflash_context_kv", False):
+            return
+        expected = self._context_target_cache_count
+        if self.disagg_producer_en:
+            expected += self._context_draft_cache_count
+        if len(self.kv_cache_info) != expected:
+            role = (
+                "prefill with appended draft KV"
+                if self.disagg_producer_en
+                else "target-only decode"
+            )
+            raise ValueError(
+                f"Context-KV requires a {role} QPC with {expected} cache bindings; "
+                f"got {len(self.kv_cache_info)}. Supply a matching QPC or compile one."
+            )
+
     def _get_binding_shapes(self, name: str, is_input: bool = True):
         # Prefer logical specialization shapes over potentially flattened bindings.
         shapes = self.session.get_bindings_shapes([name]).get(name, [])
@@ -730,9 +765,16 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
     @property
     def native_kv_cache_info(self) -> list[tuple]:
         native_info = []
-        for kv_shape, kv_type, kv_size, kv_kind in self.kv_cache_info:
+        for index, (kv_shape, kv_type, kv_size, kv_kind) in enumerate(
+            self.kv_cache_info
+        ):
             if kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
                 heads = 1 if kv_kind == KVCacheKind.INDEX else self.native_kv_heads
+                if (
+                    getattr(self, "dflash_context_kv", False)
+                    and index >= self._context_target_cache_count
+                ):
+                    heads = self._context_draft_heads
                 kv_shape = (kv_shape[0], heads, self.ctx_len) + tuple(kv_shape[3:])
             native_info.append((kv_shape, kv_type, kv_size, kv_kind))
         return native_info
@@ -768,6 +810,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 target_kv = (
                     kv_caches[bidx][:-1] if self.dflash_disagg else kv_caches[bidx]
                 )
+                if getattr(self, "dflash_context_kv", False):
+                    target_kv = kv_caches[bidx][: len(self.kv_cache_info)]
                 assert len(self.kv_cache_info) == len(target_kv), (
                     "KV buffer count mismatch"
                 )
@@ -919,11 +963,16 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         if self.dflash_disagg:
             assert logits is not None
             scratch = self._prefill_hidden_scratch
-            assert scratch is not None
+            context_kv = getattr(self, "dflash_context_kv", False)
+            assert scratch is not None or context_kv
             if not self._dflash_pipeline_buffers:
                 self._dflash_pipeline_buffers = [
                     {
-                        self.tlm_hidden_states_name: np.empty_like(scratch),
+                        **(
+                            {self.tlm_hidden_states_name: np.empty_like(scratch)}
+                            if not context_kv
+                            else {}
+                        ),
                         "logits": np.empty_like(logits[:1]),
                     }
                     for _ in range(self.session.prefill_num_execObj)
@@ -984,7 +1033,11 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             chunk_inputs = dict()
             batch_index = batch_indices[index]
             chunk_inputs["batch_index"] = batch_indices[index : index + 1].reshape(1, 1)
-            if self.dflash_disagg and pids.reshape(-1)[0] == 0:
+            if (
+                self.dflash_disagg
+                and not getattr(self, "dflash_context_kv", False)
+                and pids.reshape(-1)[0] == 0
+            ):
                 assert num_prompt_tokens_prefill is not None
                 assert self._prefill_hidden_scratch is not None
                 # Partial scheduler steps keep their features until the final chunk.
@@ -1097,7 +1150,11 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     chunk_inputs.update(buffers)
                 # Submit Chunk to LRT Queue
                 handoff = kv_caches[batch_index] if last_chunk else None
-                if self.dflash_disagg and handoff is not None:
+                if (
+                    self.dflash_disagg
+                    and not getattr(self, "dflash_context_kv", False)
+                    and handoff is not None
+                ):
                     handoff = handoff[:-1]
                 exec_obj_idx = self.session.np_run_pipeline(
                     inputs=chunk_inputs,
@@ -1108,7 +1165,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     self._dflash_pipeline_pending[exec_obj_idx] = (
                         chunk_inputs,
                         logits[index : index + 1],
-                        kv_caches[batch_index][-1] if last_chunk else None,
+                        kv_caches[batch_index][-1]
+                        if last_chunk and not getattr(self, "dflash_context_kv", False)
+                        else None,
                         buffers,
                     )
                 if self.comp_ctx_lengths_prefill is not None:
@@ -1609,14 +1668,17 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 # Collect features only after completion, before reusing outputs.
                 inputs, logits, handoff, buffers = pending
                 logits[:] = inputs["logits"]
-                slot = int(inputs["batch_index"].item())
-                positions = inputs["position_ids"][0].reshape(-1)
-                valid = positions >= 0
-                hidden = self._dflash_prefill_hidden[slot]
-                hidden[positions[valid]] = inputs[self.tlm_hidden_states_name][0, valid]
-                if handoff is not None:
-                    handoff[0, 0, : hidden.shape[0]] = hidden
-                    del self._dflash_prefill_hidden[slot]
+                if not getattr(self, "dflash_context_kv", False):
+                    slot = int(inputs["batch_index"].item())
+                    positions = inputs["position_ids"][0].reshape(-1)
+                    valid = positions >= 0
+                    hidden = self._dflash_prefill_hidden[slot]
+                    hidden[positions[valid]] = inputs[self.tlm_hidden_states_name][
+                        0, valid
+                    ]
+                    if handoff is not None:
+                        handoff[0, 0, : hidden.shape[0]] = hidden
+                        del self._dflash_prefill_hidden[slot]
                 self._dflash_pipeline_buffers.append(buffers)
 
     @property
@@ -1837,9 +1899,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                             self.prefill_bsz
                         ).reshape(-1, 1)
                     if self.dflash_disagg:
-                        prefill_inputs[self.tlm_hidden_states_name] = np.empty_like(
-                            self._prefill_hidden_scratch
-                        )
+                        if not getattr(self, "dflash_context_kv", False):
+                            prefill_inputs[self.tlm_hidden_states_name] = np.empty_like(
+                                self._prefill_hidden_scratch
+                            )
                         if "num_logits_to_keep" in self.session.input_names:
                             prefill_inputs.update(self.prefill_num_logits_buffer or {})
                     if self.is_multimodal_model and self.default_mm_kwargs:
@@ -2848,6 +2911,19 @@ def _get_qaic_compile_config(
             cfg.pop(key, None)
     if qaic_config is None:
         qaic_config = dict()
+    context_kv = bool(qaic_config.pop("dflash_context_kv", False))
+    if context_kv:
+        if dflash_cfg is None or not vllm_config.kv_transfer_config:
+            raise ValueError(
+                "DFlash context-KV is only supported in disaggregated serving."
+            )
+        if vllm_config.model_config.hf_config.model_type not in {
+            "qwen3",
+            "llama",
+            "qwen3_5",
+            "qwen3_5_moe",
+        }:
+            raise ValueError("Unsupported target architecture for DFlash context-KV.")
     if speculative_model_type in ("target", "turbo"):
         qaic_config["speculative_model_type"] = speculative_model_type
     # DFlash cross-checkpoint injection for QEfficient DFlash transforms.
@@ -2914,6 +2990,8 @@ def _get_qaic_compile_config(
                         cfg["split_retained_state_io"] = True
                         cfg.pop("split_model_io", None)
                 if not is_kv_consumer:
+                    if context_kv:
+                        qaic_config["dflash_context_kv"] = True
                     num_logits_to_keep = 1
     # On Device Sampling
     if cfg.get("aic_include_sampler") is not None:
@@ -3007,10 +3085,15 @@ def _get_qaic_compile_config(
         del cfg["task"]
     if "kv_block_size" in cfg:
         del cfg["kv_block_size"]
-    # Add kv_cache_prefix for disagg only
-    if vllm_config.kv_transfer_config:
-        from .qaic_session_np import VLLM_KV_CACHE_PREFIX
+    from .qaic_session_np import VLLM_KV_CACHE_PREFIX
 
+    # Config cleaning lowercases strings; transfer binding names are case-sensitive.
+    draft_context_import = (
+        speculative_model_type == "draft"
+        and dflash_cfg is not None
+        and cfg.get("kv_cache_prefix") == VLLM_KV_CACHE_PREFIX.lower()
+    )
+    if vllm_config.kv_transfer_config or draft_context_import:
         cfg["kv_cache_prefix"] = VLLM_KV_CACHE_PREFIX
     if qaic_config is not None:
         # qeff_model.compile(**cfg) is the production boundary that applies

@@ -1827,6 +1827,20 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     for row in range(self.num_decodes, num_reqs):
                         slot = int(self.batch_indices[row])
                         buffers = self.kv_caches[slot]
+                        length = int(self.input_batch.num_prompt_tokens[row])
+                        if getattr(self.model, "dflash_context_kv", False):
+                            count = len(self.model.kv_cache_info)
+                            self.drafter.prefill_from_context_kv(
+                                self.input_batch.req_ids[row],
+                                slot,
+                                buffers[count:],
+                                length,
+                                hidden_states_decode[row : row + 1, :1],
+                                target_hidden=self._tlm_hidden_buf[row : row + 1, :1]
+                                if getattr(self.model, "dflash_hybrid", False)
+                                else None,
+                            )
+                            continue
                         if len(buffers) != len(self.model.kv_cache_info) + 1:
                             raise ValueError("DFlash handoff lacks prompt features.")
                         length = int(self.input_batch.num_prompt_tokens[row])
@@ -2247,7 +2261,11 @@ class QaicModelRunnerAoT(GPUModelRunner):
         self.native_kv_cache_info = (
             self.model.native_kv_cache_info if self.model.disagg_serving_en else None
         )
-        if self.model.disagg_serving_en and self.model.dflash_disagg:
+        if (
+            self.model.disagg_serving_en
+            and self.model.dflash_disagg
+            and not getattr(self.model, "dflash_context_kv", False)
+        ):
             if not self.model.kv_cache_info:
                 raise ValueError(
                     "DFlash target QPC has no recognized KV handoff bindings. "
@@ -2281,9 +2299,21 @@ class QaicModelRunnerAoT(GPUModelRunner):
             if is_dflash:
                 # Size the DLM's context chunks from the target prefill width.
                 self.drafter.tlm_prefill_seq_len = self.model.prefill_seq_len
+                self.drafter.context_kv = getattr(
+                    self.model, "dflash_context_kv", False
+                )
             self.drafter.load_model()
             if is_dflash:
                 self._setup_dflash_hidden_capture()
+                if getattr(self.model, "dflash_context_kv", False):
+                    self.kv_cache_info = [
+                        *self.model.kv_cache_info,
+                        *self.drafter.model.kv_cache_info,
+                    ]
+                    self.native_kv_cache_info = [
+                        *self.model.native_kv_cache_info,
+                        *self.drafter.model.native_kv_cache_info,
+                    ]
 
         time_after_load = time.perf_counter()
         logger.info(

@@ -61,6 +61,7 @@ def _make_proposer(decode_bsz: int, block_size: int, hidden_size: int = 8):
     QPC-loading path — this proposer only needs its numpy input buffers and a
     fake session to exercise propose()'s control flow."""
     proposer = QaicDFlashProposer.__new__(QaicDFlashProposer)
+    proposer.context_kv = False
     proposer.block_size = block_size
     proposer.target_seq_len = block_size
     proposer.decode_bsz = decode_bsz

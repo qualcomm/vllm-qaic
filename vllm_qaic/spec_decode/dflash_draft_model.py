@@ -14,6 +14,7 @@ from QEfficient.generation.text_generation_inference import get_compilation_dims
 from vllm.config import VllmConfig
 from vllm_qaic.logger import init_logger
 from vllm_qaic.model_loader.qaic import load_qaic_model
+from vllm_qaic.model_loader.qaic_session_np import VLLM_KV_CACHE_PREFIX
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_input_batch import InputBatch
@@ -65,6 +66,15 @@ class QaicDFlashProposer:
         # Public num_speculative_tokens is block_size - 1 (bonus token in slot 0).
         self.block_size: int = spec_config.num_speculative_tokens + 1
         self.target_seq_len: int = self.block_size
+        self.context_kv = False
+        self._context_sliding_layers = {
+            index
+            for index, layer_type in enumerate(
+                getattr(draft_vllm_config.model_config.hf_config, "layer_types", None)
+                or []
+            )
+            if layer_type == "sliding_attention"
+        }
         self.decode_bsz: int = draft_vllm_config.scheduler_config.max_num_seqs
 
         # Runner sets tlm_prefill_seq_len from the loaded TLM before load_model().
@@ -108,6 +118,20 @@ class QaicDFlashProposer:
         override = (self._draft_vllm_config.additional_config or {}).get(
             "override_qaic_config"
         ) or {}
+        if self.context_kv:
+            qaic_config = dict(override.get("qaic_config") or {})
+            width = qaic_config.get("dflash_target_seq_len", self.block_size)
+            if width != self.block_size:
+                raise ValueError(
+                    "Context-KV mode requires block-sized DLM target inputs."
+                )
+            qaic_config["dflash_target_seq_len"] = self.block_size
+            override = {
+                **override,
+                "kv_cache_prefix": VLLM_KV_CACHE_PREFIX,
+                "split_model_io": True,
+                "qaic_config": qaic_config,
+            }
         requested_target_seq_len = (override.get("qaic_config") or {}).get(
             "dflash_target_seq_len"
         )
@@ -148,6 +172,10 @@ class QaicDFlashProposer:
             self.mask_token_id,
         )
         self.model = load_qaic_model(self._draft_vllm_config, "draft")
+        if self.context_kv and not self.model.kv_cache_info:
+            raise ValueError(
+                "Context-KV mode requires a draft QPC with cache-transfer bindings."
+            )
         cache_shapes = [info[0] for info in self.model.kv_cache_info]
         if any(len(s) != 4 or s[2] <= 0 for s in cache_shapes):
             raise ValueError(
@@ -279,6 +307,78 @@ class QaicDFlashProposer:
             tok_start = int(tok_end)
 
         self._prefill_pending = pending
+
+    def prefill_from_context_kv(
+        self,
+        req_id: str,
+        slot: int,
+        caches: list[np.ndarray],
+        length: int,
+        logits: np.ndarray,
+        target_hidden: np.ndarray | None = None,
+    ) -> None:
+        """Import prompt KV and seed one block without replaying the DLM prompt."""
+        if length <= 0 or not caches or len(caches) != len(self.model.kv_cache_info):
+            raise ValueError("DFlash handoff lacks draft context caches.")
+        imported = []
+        for index, (buffer, (shape, dtype, _, _)) in enumerate(
+            zip(caches, self.model.kv_cache_info, strict=True)
+        ):
+            if (
+                buffer.dtype != dtype
+                or buffer.ndim != 4
+                or buffer.shape[0] != 1
+                or buffer.shape[2:] != (length, shape[3])
+                or buffer.shape[1] <= 0
+                or shape[1] % buffer.shape[1]
+            ):
+                raise ValueError(
+                    "DFlash draft cache layout does not match the handoff."
+                )
+            if length > shape[2]:
+                if index // 2 not in self._context_sliding_layers:
+                    raise ValueError("DFlash prompt exceeds a full-attention cache.")
+                # The producer exports absolute positions. Sliding draft layers
+                # store the latest window at position % physical capacity.
+                capacity = shape[2]
+                ring = np.empty((1, buffer.shape[1], capacity, shape[3]), dtype=dtype)
+                offset = length % capacity
+                tail = buffer[:, :, -capacity:]
+                ring[:, :, offset:] = tail[:, :, : capacity - offset]
+                ring[:, :, :offset] = tail[:, :, capacity - offset :]
+                buffer = ring
+            if buffer.shape[1] != shape[1]:
+                buffer = np.repeat(buffer, shape[1] // buffer.shape[1], axis=1)
+            imported.append(buffer)
+        state = self._state_for(req_id)
+        state.position_counter = length - 1
+        if length + self.block_size > self.max_model_len:
+            state.dlm_candidates = None
+            state.candidates_from_prefill = False
+            return
+        self._reset_dlm_inputs()
+        self._dlm_target_hidden.fill(0)
+        if target_hidden is not None:
+            # Hybrid targets defer exactly one prompt token to the consumer.
+            self._dlm_target_hidden[0, 0] = target_hidden[0, 0]
+            self._dlm_position_ids_target[0, 0] = length - 1
+        self._dlm_input_ids[0, 0] = int(np.argmax(logits[0]))
+        self._dlm_position_ids[0] = np.arange(length, length + self.block_size)
+        self._dlm_batch_index[0, 0] = slot
+        inputs = {
+            "input_ids": self._dlm_input_ids,
+            "position_ids": self._dlm_position_ids,
+            "position_ids_target": self._dlm_position_ids_target,
+            "target_hidden": self._dlm_target_hidden,
+            "batch_index": self._dlm_batch_index,
+            "logits": self._dlm_logits_buf,
+        }
+        index = self.model.session.np_run(
+            inputs, is_prefill=True, kv_handoff=(imported, slot)
+        )
+        self.model.session.complete_inf(index, is_prefill=True)
+        state.dlm_candidates = self._dlm_logits_buf[0].argmax(axis=-1).astype(np.int64)
+        state.candidates_from_prefill = True
 
     def queue_prefill(
         self,
