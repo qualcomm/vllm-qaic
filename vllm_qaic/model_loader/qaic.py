@@ -26,7 +26,7 @@ from transformers import PretrainedConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm_qaic.logger import init_logger
-from vllm_qaic.utils.qaic_utils import KVCacheTransformation
+from vllm_qaic.utils.qaic_utils import KVCacheInfo, KVCacheTransformation
 from vllm.model_executor.layers.pooler.common import ClassifierFn
 from vllm.model_executor.layers.pooler.seqwise import (
     SequencePoolingFn,
@@ -150,6 +150,17 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         )
         self.model_layer_types = getattr(config.get_text_config(), "layer_types", None)
         self.sliding_window = getattr(config.get_text_config(), "sliding_window", None)
+        # These are independent QEff compile controls, not Decode batch/DP size.
+        self.csa_indexer_cp = override_qaic_config.get(
+            "qeff_csa_indexer_cp",
+            getattr(config.get_text_config(), "qeff_csa_indexer_cp", KVCacheInfo.TS),
+        )
+        self.hca_compressed_kv_cp = override_qaic_config.get(
+            "qeff_hca_compressed_kv_cp",
+            getattr(
+                config.get_text_config(), "qeff_hca_compressed_kv_cp", KVCacheInfo.TS
+            ),
+        )
         self.native_kv_heads = model_config.get_total_num_kv_heads()
         self.vocab_size = config.get_text_config().vocab_size
         # `override_qaic_config["prefill_seq_len"]` defines the prefill chunk length.
@@ -545,6 +556,8 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             native_kv_heads=getattr(self, "native_kv_heads", 1),
             index_block_size=getattr(self, "index_block_size", None),
             sliding_window=getattr(self, "sliding_window", None),
+            csa_indexer_cp=getattr(self, "csa_indexer_cp", KVCacheInfo.TS),
+            hca_compressed_kv_cp=getattr(self, "hca_compressed_kv_cp", KVCacheInfo.TS),
         )
 
         # ODS QPCs do not expose logits; use a dummy 3D shape for bookkeeping.

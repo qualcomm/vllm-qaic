@@ -49,7 +49,11 @@ from qaic_disagg.kv_handoff.protocol import (
     QaicKvHandOffPutReq,
     QaicKvHandOffReqType,
 )
-from vllm_qaic.utils.qaic_utils import KVCacheInfo, KVCacheKind, KVGranularity
+from vllm_qaic.utils.qaic_utils import (
+    KVCacheInfo,
+    KVCacheKind,
+    KVGranularity,
+)
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,

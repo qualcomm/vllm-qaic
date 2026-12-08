@@ -88,6 +88,14 @@ class KVCacheInfo:
     native_kv_heads: int = 1
     index_block_size: int | None = None
     sliding_window: int | None = None
+    context_parallel_size: int = 16
+
+    def batch_axis(self, shape: tuple) -> int:
+        """DeepSeek rank-4 states fold the request row into axis 1, not CP."""
+        return int(
+            len(shape) == 4
+            and self.is_deepseek_v4(self.model_type, self.model_architectures)
+        )
 
     @staticmethod
     def _normalized_model_names(
@@ -139,20 +147,15 @@ class KVCacheInfo:
         if cls.is_minimax_m3(model_type, architectures):
             if "index_key" in name:
                 return KVCacheKind.INDEX
-            if layer < len(layer_types) and "sparse" in layer_types[layer].lower():
+            if "sparse" in layer_types[layer].lower():
                 return KVCacheKind.MSA
             return KVCacheKind.FA
 
         if cls.is_deepseek_v4(model_type, architectures):
             if "sliding_window_kv" in name:
-                layer_type = (
-                    layer_types[layer].lower() if layer < len(layer_types) else ""
-                )
-                return (
-                    KVCacheKind.SWA
-                    if "sliding" in layer_type or layer < 2
-                    else KVCacheKind.HCA0
-                )
+                # Flash exports SWA on layers 0/1 and HCA windows thereafter.
+                # This binding distinction does not require HF layer metadata.
+                return KVCacheKind.SWA if layer < 2 else KVCacheKind.HCA0
             if "actual_compressed_kv" in name:
                 return KVCacheKind.HCA1
             if "compressor_kv_buffer" in name:
@@ -181,6 +184,8 @@ class KVCacheInfo:
         native_kv_heads: int = 1,
         index_block_size: int | None = None,
         sliding_window: int | None = None,
+        csa_indexer_cp: int = 16,
+        hca_compressed_kv_cp: int = 16,
     ) -> "KVCacheInfo":
         """Create per-binding metadata after classifying the binding name."""
         kv_kind = cls.classify(
@@ -217,6 +222,13 @@ class KVCacheInfo:
             native_kv_heads=native_kv_heads,
             index_block_size=index_block_size,
             sliding_window=sliding_window,
+            context_parallel_size=(
+                hca_compressed_kv_cp
+                if kv_kind == KVCacheKind.HCA1
+                else csa_indexer_cp
+                if kv_kind == KVCacheKind.CSA2
+                else 1
+            ),
         )
 
     def _t1(self, cache: np.ndarray, cp: int) -> np.ndarray:
@@ -252,6 +264,10 @@ class KVCacheInfo:
         ):
             batch, _, slots, features = decode_shape
             heads = 1 if self.kv_kind == KVCacheKind.INDEX else self.native_kv_heads
+            if heads <= 0 or self.TS % heads:
+                raise ValueError(
+                    f"M3 KV heads must be a positive divisor of {self.TS}, got {heads}"
+                )
             cp = self.TS // heads
             return (batch, heads, slots * cp, features)
         if self.kv_kind in (
@@ -281,17 +297,16 @@ class KVCacheInfo:
         return tuple(decode_shape)
 
     @staticmethod
-    def _t2(cache: np.ndarray, cp: int) -> np.ndarray:
-        if cache.ndim == 4 and cache.shape[1] == 1:
-            cache = cache[:, 0]
-        batch, slots, features = cache.shape
-        return np.ascontiguousarray(cache.reshape(batch, cp, slots // cp, features))
+    def _t2(cache: np.ndarray) -> np.ndarray:
+        """Keep the complete local window in a single folded request row."""
+        if cache.ndim == 3:
+            cache = cache[:, None]
+        return np.ascontiguousarray(cache)
 
     @staticmethod
-    def _t3(cache: np.ndarray, cp: int) -> np.ndarray:
-        if cache.ndim == 4 and cache.shape[1] == 1:
-            cache = cache[:, 0]
-        return np.repeat(cache[:, None], cp, axis=1)
+    def _t3(cache: np.ndarray) -> np.ndarray:
+        """Fold one request's state without copying it into other batch rows."""
+        return KVCacheInfo._t2(cache)
 
     @staticmethod
     def _t4(cache: np.ndarray, cp: int, capacity: int) -> np.ndarray:
@@ -299,7 +314,7 @@ class KVCacheInfo:
         if cache.ndim == 4 and cache.shape[1] == 1:
             cache = cache[:, 0]
         batch, slots, features = cache.shape
-        if capacity % cp != 0 or slots > capacity:
+        if cp <= 0 or capacity % cp != 0 or slots > capacity:
             raise ValueError(
                 f"T4 requires capacity divisible by CP and slots <= capacity; "
                 f"got capacity={capacity}, CP={cp}, slots={slots}"
@@ -318,20 +333,44 @@ class KVCacheInfo:
             )
         if self.transformation == KVCacheTransformation.T0 or cache.size == 0:
             return cache
-        if cache.ndim == 4 and cache.shape[1] == decode_shape[1]:
-            return cache
         if self.transformation == KVCacheTransformation.T1:
-            cp = self.TS
-            if self.kv_kind in (KVCacheKind.FA, KVCacheKind.MSA):
-                cp //= cache.shape[1]
+            if cache.ndim == 4 and cache.shape[1] == decode_shape[1]:
+                return cache
+            heads = cache.shape[1] if cache.ndim == 4 else 1
+            if heads <= 0 or self.TS % heads:
+                raise ValueError(
+                    f"M3 KV heads must be a positive divisor of {self.TS}, got {heads}"
+                )
+            cp = self.TS // heads
             return self._t1(cache, cp)
+        if len(decode_shape) != 4 or cache.ndim not in (3, 4):
+            raise ValueError(
+                f"Unexpected DeepSeek handoff shapes: {cache.shape} -> {decode_shape}"
+            )
+        if cache.shape[0] != 1 or (cache.ndim == 4 and cache.shape[1] != 1):
+            raise ValueError(
+                f"DeepSeek handoff expects one request row, got {cache.shape}"
+            )
+        if cache.shape[-1] != decode_shape[-1]:
+            raise ValueError(
+                f"KV feature dimension mismatch: {cache.shape} -> {decode_shape}"
+            )
         if self.transformation == KVCacheTransformation.T2:
-            return self._t2(cache, self.TS)
-        if self.transformation == KVCacheTransformation.T3:
-            return self._t3(cache, self.TS)
-        if self.transformation == KVCacheTransformation.T4:
-            return self._t4(cache, self.TS, decode_shape[2])
-        raise ValueError(f"Unsupported KV transform {self.transformation!r}")
+            result = self._t2(cache)
+        elif self.transformation == KVCacheTransformation.T3:
+            result = self._t3(cache)
+        elif self.transformation == KVCacheTransformation.T4:
+            return self._t4(cache, self.context_parallel_size, decode_shape[2])
+        else:
+            raise ValueError(f"Unsupported KV transform {self.transformation!r}")
+        slots = result.shape[2]
+        if slots > decode_shape[2] or (
+            self.granularity == KVGranularity.FULL and slots != decode_shape[2]
+        ):
+            raise ValueError(
+                f"KV slot dimension mismatch: {cache.shape} -> {decode_shape}"
+            )
+        return result
 
 
 def compute_max_decode_tokens(
