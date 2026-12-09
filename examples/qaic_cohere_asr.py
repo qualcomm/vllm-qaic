@@ -17,10 +17,6 @@ from pathlib import Path
 from openai import OpenAI
 
 
-DEFAULT_MODEL = "CohereLabs/cohere-transcribe-03-2026"
-DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -35,10 +31,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--model", default=DEFAULT_MODEL, help="Served Cohere ASR model ID"
+        "--model",
+        default="CohereLabs/cohere-transcribe-03-2026",
+        help="Served Cohere ASR model ID",
     )
     parser.add_argument(
-        "--base-url", default=DEFAULT_BASE_URL, help="vLLM OpenAI API base URL"
+        "--base-url",
+        default="http://127.0.0.1:8000/v1",
+        help="vLLM OpenAI API base URL",
     )
     return parser.parse_args()
 

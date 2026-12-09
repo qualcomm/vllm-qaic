@@ -9,18 +9,17 @@
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
-from functools import cached_property
 from typing import Any, Protocol, cast
 
 import torch
 from packaging.version import Version as _Version
 from qwen_vl_utils import smart_resize
-from transformers import AutoProcessor
 from transformers import BatchFeature, TensorType
 from transformers import __version__ as _transformers_version
 from transformers.image_processing_utils import select_best_resolution
 from transformers.image_transforms import group_images_by_shape, reorder_images
 from transformers.image_utils import SizeDict
+from transformers.models.cohere_asr import CohereAsrFeatureExtractor
 from transformers.models.qwen2_5_vl import Qwen2_5_VLProcessor
 from transformers.models.qwen3_vl import Qwen3VLProcessor
 from transformers.processing_utils import ProcessorMixin
@@ -98,6 +97,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdateDetails,
     cached_encode,
 )
+from vllm.transformers_utils.processors.cohere_asr import CohereASRProcessor
 
 logger = init_logger(__name__)
 try:
@@ -164,61 +164,75 @@ if not getattr(
     Gemma4ForConditionalGeneration._qaic_memory_info_patch_installed = True
 
 
-class QaicCohereASRMultiModalProcessor(CohereASRMultiModalProcessor):
-    """Use Cohere's HF processor so QPC inputs match QEff export semantics."""
+class QaicCohereASRFeatureExtractor(CohereAsrFeatureExtractor):
+    """Expose vLLM sizing metadata while retaining native HF extraction."""
 
-    @cached_property
-    def _qaic_hf_processor(self):
-        model_config = self.info.ctx.model_config
-        return AutoProcessor.from_pretrained(
-            model_config.model,
-            revision=model_config.revision,
-            trust_remote_code=False,
-        )
+    @property
+    def max_duration(self) -> float:
+        return self.max_audio_clip_s
 
-    def _apply_hf_processor_main(
+    def get_seq_len(self, num_samples: int) -> torch.Tensor:
+        # Native HF's valid-frame count, not the physical STFT feature width.
+        return torch.floor_divide(
+            torch.as_tensor(num_samples) + self.n_fft // 2 * 2 - self.n_fft,
+            self.hop_length,
+        ).to(torch.long)
+
+
+class QaicCohereASRProcessor(CohereASRProcessor):
+    """Adapt native HF audio fields before vLLM handles output dtype/device."""
+
+    feature_extractor_class = "CohereAsrFeatureExtractor"
+
+    def __call__(
         self,
-        mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
+        text=None,
+        audio=None,
+        sampling_rate=None,
+        return_tensors=None,
+        **kwargs,
     ) -> BatchFeature:
-        valid_mm_items = mm_items.select(
-            {key for key, count in mm_items.get_all_counts().items() if count > 0}
+        output = super().__call__(
+            text=text,
+            audio=audio,
+            sampling_rate=sampling_rate,
+            return_tensors=return_tensors,
+            **kwargs,
         )
-        processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
-        if not processor_data:
-            return BatchFeature(dict(passthrough_data))
+        if "input_features" in output:
+            if output["input_features"].shape[0] != 1:
+                raise ValueError(
+                    "QAIC Cohere ASR supports one audio chunk per request. "
+                    "Split long audio into separate requests."
+                )
+            output["input_features"] = output["input_features"].swapaxes(1, 2)
+            output["length"] = output.pop("attention_mask").sum(axis=-1)
+            output.pop("audio_chunk_index", None)
+        return output
 
-        processor_data, hf_processor_mm_kwargs = self._preprocess_hf_mm_data(
-            processor_data, hf_processor_mm_kwargs
-        )
-        prompt = self._get_hf_processor_text(mm_items.get_all_counts())
 
-        # vLLM builds the request-specific decoder control prefix separately.
-        # Run its processor only for prompt tokenization, then extract audio
-        # once with the native HF feature extractor used by QEff.
-        processed_outputs = self.info.ctx.call_hf_processor(
-            self.info.get_hf_processor(**hf_processor_mm_kwargs),
-            {} if prompt is None else {"text": prompt},
-            hf_processor_mm_kwargs,
-        )
+class QaicCohereASRProcessingInfo(CohereASRProcessingInfo):
+    def get_hf_processor(self, **kwargs: object) -> QaicCohereASRProcessor:
+        # Like upstream Cohere, cache one processor; request kwargs are handled
+        # by the inherited processor call, not by extractor initialization.
+        if not hasattr(self, "_cached_hf_processor"):
+            model_config = self.ctx.model_config
+            feature_extractor = QaicCohereASRFeatureExtractor.from_pretrained(
+                model_config.model,
+                revision=model_config.revision,
+                trust_remote_code=False,
+            )
+            feature_extractor.max_audio_clip_s = self.get_hf_config().max_audio_clip_s
+            self._cached_hf_processor = QaicCohereASRProcessor(
+                feature_extractor=feature_extractor,
+                tokenizer=self.ctx.tokenizer,
+            )
+        return self._cached_hf_processor
 
-        feature_extractor = self._qaic_hf_processor.feature_extractor
-        feature_extractor.max_audio_clip_s = self.info.get_hf_config().max_audio_clip_s
-        audio_outputs = feature_extractor(
-            processor_data["audio"],
-            sampling_rate=feature_extractor.sampling_rate,
-            return_tensors="pt",
-        )
-        processed_outputs["input_features"] = audio_outputs[
-            "input_features"
-        ].transpose(1, 2).contiguous()
-        processed_outputs["length"] = audio_outputs["attention_mask"].sum(dim=-1)
-        processed_outputs.update(passthrough_data)
-        return self._postprocess_hf_mm_data(
-            processor_data,
-            hf_processor_mm_kwargs,
-            processed_outputs,
-        )
+    def get_feature_extractor(self, **kwargs: object) -> QaicCohereASRFeatureExtractor:
+        feature_extractor = self.get_hf_processor(**kwargs).feature_extractor
+        assert isinstance(feature_extractor, QaicCohereASRFeatureExtractor)
+        return feature_extractor
 
 
 class QaicGemma3MultiModalProcessor(Gemma3MultiModalProcessor):
@@ -814,8 +828,8 @@ class QaicQwen3_5MoeProcessingInfo(QaicQwen3VLProcessingInfo, Qwen3_5MoeProcessi
 def register_qaic_custom_mm_processor(model_type: str):
     MODEL_PROCESSOR_MAP = {
         "cohere_asr": (
-            QaicCohereASRMultiModalProcessor,
-            CohereASRProcessingInfo,
+            CohereASRMultiModalProcessor,
+            QaicCohereASRProcessingInfo,
             CohereASRDummyInputsBuilder,
             CohereAsrForConditionalGeneration,
         ),

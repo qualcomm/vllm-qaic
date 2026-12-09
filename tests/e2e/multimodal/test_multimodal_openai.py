@@ -72,7 +72,7 @@ def test_audio(
 
 @pytest.mark.qaic_test_config(
     model_name="CohereLabs/cohere-transcribe-03-2026",
-    dtype="auto",
+    dtype=None,
     kv_dtype="auto",
     ctx_len=512,
     decode_bsz=1,
