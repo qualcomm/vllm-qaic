@@ -356,32 +356,41 @@ def test_qwen35_loader_restores_native_config(monkeypatch, tmp_path, runner_type
 
 @pytest.mark.parametrize("vllm_override", [False, True])
 @pytest.mark.parametrize("native_available", [False, True])
+@pytest.mark.parametrize("model_type", ["llama", "qwen2"])
+@pytest.mark.parametrize("tie_word_embeddings", [False, True])
 def test_native_config_conversion_preserves_unrelated_registrations(
-    monkeypatch, tmp_path, vllm_override, native_available
+    monkeypatch,
+    tmp_path,
+    vllm_override,
+    native_available,
+    model_type,
+    tie_word_embeddings,
 ):
     import QEfficient
-    from transformers import LlamaConfig
+    from transformers import LlamaConfig, Qwen2Config
     from transformers.models.auto.configuration_auto import (
         CONFIG_MAPPING,
         CONFIG_MAPPING_NAMES,
     )
     from vllm_qaic.model_loader import qaic
 
-    class CompatibilityConfig(LlamaConfig):
+    native_cls = {"llama": LlamaConfig, "qwen2": Qwen2Config}[model_type]
+
+    class CompatibilityConfig(native_cls):
         pass
 
-    LlamaConfig(tie_word_embeddings=False).save_pretrained(tmp_path)
-    monkeypatch.setitem(CONFIG_MAPPING._extra_content, "llama", CompatibilityConfig)
+    native_cls(tie_word_embeddings=tie_word_embeddings).save_pretrained(tmp_path)
+    monkeypatch.setitem(CONFIG_MAPPING._extra_content, model_type, CompatibilityConfig)
     monkeypatch.setattr(
         qaic,
         "_CONFIG_REGISTRY",
-        {"llama": CompatibilityConfig} if vllm_override else {},
+        {model_type: CompatibilityConfig} if vllm_override else {},
     )
     if not native_available:
-        monkeypatch.delitem(CONFIG_MAPPING_NAMES, "llama")
+        monkeypatch.delitem(CONFIG_MAPPING_NAMES, model_type)
     compatibility = CompatibilityConfig.from_pretrained(tmp_path)
     compatibility.max_position_embeddings = 2048
-    compatibility.tie_word_embeddings = True
+    compatibility.tie_word_embeddings = not tie_word_embeddings
     original = compatibility.to_dict()
     load = Mock(return_value=object())
     monkeypatch.setattr(QEfficient.QEFFAutoModelForCausalLM, "from_pretrained", load)
@@ -395,16 +404,15 @@ def test_native_config_conversion_preserves_unrelated_registrations(
         is_multimodal_model=False,
         runner_type="generate",
     )
+    # The shared conversion must also preserve ordinary, non-DFlash model configs.
     get_hf_model(config)
     restored = load.call_args.kwargs["config"]
-    expected = (
-        LlamaConfig if vllm_override and native_available else CompatibilityConfig
-    )
+    expected = native_cls if vllm_override and native_available else CompatibilityConfig
     assert type(restored) is expected
     assert restored.max_position_embeddings == 2048
-    assert restored.tie_word_embeddings is False
+    assert restored.tie_word_embeddings is tie_word_embeddings
     assert compatibility.to_dict() == original
-    assert CONFIG_MAPPING["llama"] is CompatibilityConfig
+    assert CONFIG_MAPPING[model_type] is CompatibilityConfig
 
 
 @pytest.mark.parametrize("architecture", ["DFlashDraftModel", "DFlash2DraftModel"])
