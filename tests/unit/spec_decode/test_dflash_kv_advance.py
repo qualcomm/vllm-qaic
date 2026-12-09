@@ -594,8 +594,9 @@ def test_update_prefill_kv_checks_final_prompt_boundary(prompt_len, target_width
 @pytest.mark.parametrize("cache_bindings", [True, False])
 @pytest.mark.parametrize("named_specialization", [True, False])
 def test_dlm_context_limit_uses_loaded_cache_capacity(
-    monkeypatch, tmp_path, compiled_ctx, cache_bindings, named_specialization
+    monkeypatch, tmp_path, caplog, compiled_ctx, cache_bindings, named_specialization
 ):
+    caplog.set_level("WARNING")
     proposer, _ = _make_proposer(2, 16)
     proposer.tlm_prefill_seq_len = 128
     proposer._draft_vllm_config = SimpleNamespace(
@@ -628,6 +629,21 @@ def test_dlm_context_limit_uses_loaded_cache_capacity(
     )
     proposer.load_model()
     assert proposer.max_model_len == min(4096, compiled_ctx)
+    if compiled_ctx < 4096:
+        assert len(caplog.records) == 1
+        warning = caplog.records[0].getMessage()
+        assert f"QPC KV capacity ({compiled_ctx})" in warning
+        assert "max_model_len (4096)" in warning
+        assert f"lowering the drafting limit to {compiled_ctx}" in warning
+        assert "Drafting will stop when the next block no longer fits" in warning
+        assert "Use a draft QPC with a larger context" in warning
+    else:
+        assert not caplog.records
+
+    caplog.clear()
+    proposer.load_model()
+    assert proposer.max_model_len == min(4096, compiled_ctx)
+    assert not caplog.records
 
 
 @pytest.mark.parametrize("method", ["dflash", "draft_model", "ngram", "suffix"])

@@ -161,6 +161,16 @@ class QaicDFlashProposer:
         )
         if capacity <= 0:
             raise ValueError("DFlash DLM QPC requires positive KV capacity.")
+        if capacity < self.max_model_len:
+            logger.warning(
+                "DFlash DLM QPC KV capacity (%d) is smaller than configured "
+                "max_model_len (%d); lowering the drafting limit to %d. "
+                "Drafting will stop when the next block no longer fits. "
+                "Use a draft QPC with a larger context for longer requests.",
+                capacity,
+                self.max_model_len,
+                capacity,
+            )
         self.max_model_len = min(self.max_model_len, capacity)
         target_info = self.model.get_io_shape_and_dtype("target_hidden")
         position_info = self.model.get_io_shape_and_dtype("position_ids_target")
