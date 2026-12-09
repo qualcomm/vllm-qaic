@@ -124,6 +124,11 @@ docker run --rm -it --network host \
 
 ## DFlash Speculative Decoding
 
+!!! note "Non-disaggregated serving"
+    DFlash and DFlash2 currently require `kv_transfer_config=None` for both
+    text-only and VLM targets. Disaggregated DFlash support is handled separately
+    from this implementation; the restriction is not limited to VLMs.
+
 !!! note "VLM draft-model support"
     In AOT mode, DFlash supports Qwen3.5 dense, Qwen3.5-MoE, Qwen3-VL, and Gemma4
     VLM targets with a compatible DFlash draft checkpoint. Set
@@ -233,4 +238,4 @@ No additional hardware is required — both models run on the same device.
 
 ## SpD with Disaggregated Serving
 
-SpD can be combined with disaggregated serving — proposals are generated and verified entirely on the decode node. See [Disaggregated Serving](disaggregated_serving.md#speculative-decoding-with-disaggregated-serving).
+The `ngram`, `suffix`, and `draft_model` methods can be combined with disaggregated serving; `dflash` is not supported by this implementation. Proposals are generated and verified entirely on the decode node. See [Disaggregated Serving](disaggregated_serving.md#speculative-decoding-with-disaggregated-serving).
