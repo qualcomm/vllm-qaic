@@ -94,11 +94,10 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         mm_input_names = [
             "pixel_values",
             "input_features",
+            "feature_lengths",
             "vision_embeds",
             "image_position_ids",
         ]
-        if self.config.model_type == "cohere_asr":
-            mm_input_names.append("feature_lengths")
         for input_name in mm_input_names:
             if result := self.get_io_shape_and_dtype(input_name):
                 self.mm_input_info[input_name] = (result[0], result[1])
@@ -129,31 +128,22 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
                 )
             self.decode_batch_inputs.update(self.default_mm_kwargs)
 
-        if self.config.model_type == "whisper":
-            self.default_mm_kwargs = {}
-            for k, v in self.mm_input_info.items():
-                if k == "input_features":
-                    _shape = v[0].copy()
-                    _shape[-1] = 1  # Feature vector during decode is 1
-                    self.default_mm_kwargs["input_features"] = np.empty(
-                        _shape, dtype=v[1]
-                    )
-            self.decode_batch_inputs.update(self.default_mm_kwargs)
-        elif self.config.model_type == "cohere_asr":
+        if "input_features" in self.mm_input_info:
             input_features_shape, input_features_dtype = self.mm_input_info[
                 "input_features"
-            ]
-            feature_lengths_shape, feature_lengths_dtype = self.mm_input_info[
-                "feature_lengths"
             ]
             decode_shape = input_features_shape.copy()
             decode_shape[-1] = 1
             self.default_mm_kwargs = {
                 "input_features": np.zeros(decode_shape, dtype=input_features_dtype),
-                "feature_lengths": np.ones(
-                    feature_lengths_shape, dtype=feature_lengths_dtype
-                ),
             }
+            if "feature_lengths" in self.mm_input_info:
+                feature_lengths_shape, feature_lengths_dtype = self.mm_input_info[
+                    "feature_lengths"
+                ]
+                self.default_mm_kwargs["feature_lengths"] = np.ones(
+                    feature_lengths_shape, dtype=feature_lengths_dtype
+                )
             self.decode_batch_inputs.update(self.default_mm_kwargs)
 
     def _to_np(
@@ -407,39 +397,73 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             )
         elif "input_features" in kwargs:
             assert isinstance(kwargs["input_features"], torch.Tensor)
-            if self.config.model_type == "cohere_asr":
-                input_features = self._to_np(kwargs["input_features"])
-                feature_lengths = self._to_np(kwargs.pop("length"))
-                target_features_shape, target_features_dtype = self.mm_input_info[
-                    "input_features"
-                ]
+            target_features_shape, target_features_dtype = self.mm_input_info[
+                "input_features"
+            ]
+            input_features = kwargs["input_features"]
+            if input_features.ndim == len(target_features_shape) - 1:
+                input_features = input_features.unsqueeze(0)
+            if (
+                input_features.ndim != len(target_features_shape)
+                or list(input_features.shape[:-1]) != target_features_shape[:-1]
+            ):
+                raise ValueError(
+                    "Input feature batch/mel dimensions must match the QPC "
+                    f"binding {target_features_shape[:-1]}; got "
+                    f"{list(input_features.shape)}. Only time padding is supported."
+                )
+            if input_features.shape[-1] == 0:
+                raise ValueError("Input features must contain at least one frame.")
+            if input_features.shape[-1] > target_features_shape[-1]:
+                raise ValueError(
+                    "Input feature length exceeds the QPC encoder binding: "
+                    f"got {input_features.shape[-1]}, maximum is "
+                    f"{target_features_shape[-1]}."
+                )
+            if "feature_lengths" in self.mm_input_info:
                 target_lengths_shape, target_lengths_dtype = self.mm_input_info[
                     "feature_lengths"
                 ]
-                if input_features.ndim == len(target_features_shape) - 1:
-                    input_features = np.expand_dims(input_features, axis=0)
-                if input_features.shape[-1] > target_features_shape[-1]:
+                if "length" not in kwargs:
                     raise ValueError(
-                        "Cohere ASR input feature length exceeds the QPC encoder "
-                        f"binding: got {input_features.shape[-1]}, maximum is "
-                        f"{target_features_shape[-1]}."
+                        "The QPC binding requires processor-provided lengths."
                     )
-                padded_features = np.zeros(
-                    target_features_shape, dtype=target_features_dtype
+                feature_lengths = np.asarray(self._to_np(kwargs.pop("length")))
+                if not np.issubdtype(feature_lengths.dtype, np.integer):
+                    raise ValueError("Feature lengths must have an integer dtype.")
+                if feature_lengths.ndim == 0:
+                    feature_lengths = feature_lengths[None]
+                if list(feature_lengths.shape) != target_lengths_shape:
+                    raise ValueError(
+                        f"Feature length shape {list(feature_lengths.shape)} must "
+                        f"match the QPC binding {target_lengths_shape}."
+                    )
+                if np.any(feature_lengths < 0) or np.any(
+                    feature_lengths > input_features.shape[-1]
+                ):
+                    raise ValueError(
+                        "Feature lengths must be between zero and the original "
+                        f"physical feature width {input_features.shape[-1]}."
+                    )
+                kwargs["feature_lengths"] = feature_lengths.astype(
+                    target_lengths_dtype, copy=False
                 )
-                padded_features[..., : input_features.shape[-1]] = input_features
-                kwargs["input_features"] = padded_features
-                kwargs["feature_lengths"] = feature_lengths.reshape(
-                    target_lengths_shape
-                ).astype(
-                    target_lengths_dtype,
-                    copy=False,
+            elif input_features.shape[-1] != target_features_shape[-1]:
+                raise ValueError(
+                    "Input features without a feature_lengths binding must "
+                    "match the QPC feature width: "
+                    f"got {input_features.shape[-1]}, expected "
+                    f"{target_features_shape[-1]}. Prepare fixed-width features "
+                    "with the model's feature extractor."
                 )
-            else:
-                input_features_shape = self.mm_input_info["input_features"][0]
-                kwargs["input_features"] = kwargs["input_features"].reshape(
-                    input_features_shape
-                )
+            # Shape and overflow checks above permit time padding only, never
+            # the shared helper's cropping fallback. Keep original validity.
+            kwargs["input_features"] = self._pad_or_crop(
+                input_features,
+                target_features_shape,
+                target_features_dtype,
+                binding_name="input_features",
+            )
         # Gemma4: vLLM processor outputs position IDs as "pixel_position_ids"
         # but the QPC binding is named "image_position_ids". Rename before filtering.
         if "pixel_position_ids" in kwargs:

@@ -1062,16 +1062,6 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     (1, self.prefill_seq_len), self.config.decoder_start_token_id
                 )
                 pids = pids[..., : self.prefill_seq_len]
-            elif self.config.model_type == "cohere_asr":
-                bos_token_id = getattr(self.config, "bos_token_id", None)
-                if (
-                    bos_token_id is not None
-                    and iids.size > 1
-                    and iids[0] == bos_token_id
-                ):
-                    iids = iids[1:]
-                    pids = pids[..., 1:]
-                    pids = pids - pids[..., :1]
 
             # create chunk inputs
             chunk_inputs = dict()
