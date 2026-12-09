@@ -550,7 +550,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             stages=self.stages,
             cluster_id=cluster_id,
             use_async_scheduling=self.use_async_scheduling,
-            model_type=getattr(getattr(self, "config", None), "model_type", None),
+            model_type=self.config.model_type,
             model_arch_hf=getattr(self, "model_arch_hf", None),
             model_layer_types=getattr(self, "model_layer_types", None),
             native_kv_heads=getattr(self, "native_kv_heads", 1),
