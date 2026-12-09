@@ -26,7 +26,11 @@ from transformers import PretrainedConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm_qaic.logger import init_logger
-from vllm_qaic.utils.qaic_utils import KVCacheInfo, KVCacheTransformation
+from vllm_qaic.utils.qaic_utils import (
+    KVCacheInfo,
+    KVCacheModelFamily,
+    KVCacheTransformation,
+)
 from vllm.model_executor.layers.pooler.common import ClassifierFn
 from vllm.model_executor.layers.pooler.seqwise import (
     SequencePoolingFn,
@@ -750,7 +754,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                         resharded = resharded or transformed.shape != buf.shape
                         kv_caches[bidx][buff_idx] = transformed
                     elif (
-                        not self.session._is_deepseek_v4
+                        self.session.model_family != KVCacheModelFamily.DEEPSEEK_V4
                         and buf.size > 0
                         and target_heads != buf.shape[1]
                     ):

@@ -14,7 +14,11 @@ import torch
 import regex as re
 
 from vllm_qaic.logger import init_logger
-from vllm_qaic.utils.qaic_utils import KVCacheInfo, KVGranularity
+from vllm_qaic.utils.qaic_utils import (
+    KVCacheInfo,
+    KVCacheModelFamily,
+    KVGranularity,
+)
 
 try:
     import qaicrt
@@ -252,10 +256,7 @@ class QAICInferenceSession:
         self.sliding_window = sliding_window
         self.csa_indexer_cp = csa_indexer_cp
         self.hca_compressed_kv_cp = hca_compressed_kv_cp
-        self._is_minimax_m3 = KVCacheInfo.is_minimax_m3(
-            self.model_type, self.model_arch_hf
-        )
-        self._is_deepseek_v4 = KVCacheInfo.is_deepseek_v4(
+        self.model_family = KVCacheInfo.model_family(
             self.model_type, self.model_arch_hf
         )
 
@@ -305,7 +306,10 @@ class QAICInferenceSession:
         if _num_kv_cache_info:
             buffer_spec_json = (
                 self.get_json_for_kv_cache_slicing()
-                if not (self.is_hybrid_kv or self._is_minimax_m3)
+                if not (
+                    self.is_hybrid_kv
+                    or self.model_family == KVCacheModelFamily.MINIMAX_M3
+                )
                 else self.get_json_for_full_kv_cache_slicing()
             )
             self.kv_slicing_spec_handle = self.get_slicing_spec_handle(
@@ -339,31 +343,12 @@ class QAICInferenceSession:
         )
 
     def _is_kv_cache_name(self, name: str) -> bool:
-        lower_name = name.lower()
-        if self._is_minimax_m3 and lower_name.startswith(
-            ("past_key", "past_value", "index_key")
-        ):
-            return True
-        if self._is_deepseek_v4 and any(
-            token in lower_name
-            for token in (
-                "sliding_window_kv",
-                "actual_compressed_kv",
-                "compressor_kv_buffer",
-                "compressor_gate_buffer",
-                "local_kv_cache",
-                "compressed_kv_cache",
-                "indexer_kv_cache",
-                "compressor_kv_state",
-                "compressor_score_state",
-                "indexer_kv_state",
-                "indexer_score_state",
-            )
-        ):
-            return True
-        if self.use_legacy_slicing_spec:
-            return name.startswith(("past_key", "past_value", "index_key"))
-        return VLLM_KV_CACHE_PREFIX in name
+        return KVCacheInfo.is_kv_cache_binding(
+            name,
+            self.model_family,
+            use_legacy_slicing_spec=self.use_legacy_slicing_spec,
+            generic_prefix=VLLM_KV_CACHE_PREFIX,
+        )
 
     def get_json_for_full_kv_cache_slicing(self):
         buffer_specs = []
@@ -640,30 +625,6 @@ class QAICInferenceSession:
         index=0,
         slicing_spec_handle=None,
     ):
-        if self._is_deepseek_v4:
-            parameters = dict(slicing_parameters)
-            for (name, binding_index), array in zip(
-                buff_map, kv_cache_buffers, strict=True
-            ):
-                target_shape = tuple(self.bindings[binding_index].dims)
-                info = self._kv_binding_info(name)
-                batch_axis = info.batch_axis(target_shape)
-                starts = [0] * len(target_shape)
-                starts[batch_axis] = int(parameters["batch_index"])
-                if info.granularity == KVGranularity.PARTIAL:
-                    starts[2 if len(target_shape) == 4 else 1] = int(
-                        parameters["ctx_start"]
-                    )
-                if len(array.shape) != len(target_shape) or any(
-                    start < 0 or start + size > limit
-                    for start, size, limit in zip(
-                        starts, array.shape, target_shape, strict=True
-                    )
-                ):
-                    raise ValueError(
-                        f"KV handoff slice out of bounds for {name}: "
-                        f"shape={array.shape}, starts={starts}, binding={target_shape}"
-                    )
         result = self._set_data_with_slices(
             kv_cache_buffers,
             slicing_parameters,
@@ -673,7 +634,7 @@ class QAICInferenceSession:
             buff_map,
             index,
         )
-        if self._is_deepseek_v4:
+        if self.model_family == KVCacheModelFamily.DEEPSEEK_V4:
             self._kv_handoff_buffers.setdefault(index, []).extend(kv_cache_buffers)
         return result
 
@@ -815,7 +776,7 @@ class QAICInferenceSession:
             batch_index = int(inputs["batch_index"].item())
             buff_map = self.prefill_buff_map[:-1]
             slicing_spec_handle = None
-            if self._is_deepseek_v4:
+            if self.model_family == KVCacheModelFamily.DEEPSEEK_V4:
                 # Bind actual output sizes as well as the input sizes on Decode.
                 slicing_spec_handle = self.build_slicing_spec_handle_from_buffers(
                     dict(

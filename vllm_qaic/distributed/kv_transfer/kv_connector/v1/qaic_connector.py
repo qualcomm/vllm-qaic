@@ -173,13 +173,12 @@ class ShmBuffer:
         # kv_cache_info contains (shape, dtype, bytes, layout metadata).
         for info in kv_cache_info:
             kv_shape, kv_type, _ = info[:3]
-            kv_info = info[3] if len(info) > 3 else None
-            _kv_shape = self._get_kv_shape(
-                use_full_kv_transfer,
-                kv_shape,
-                num_tokens,
-                kv_info,
-                self.preserve_shape,
+            _kv_shape = (
+                tuple(kv_shape)
+                if self.preserve_shape
+                else self._get_kv_shape(
+                    use_full_kv_transfer, kv_shape, num_tokens, info[3]
+                )
             )
             _bytes_of_buffer = 1
             for dim in _kv_shape:
@@ -234,15 +233,14 @@ class ShmBuffer:
         # create list of numpy arrays
         for i, info in enumerate(self.kv_cache_info):
             kv_shape, kv_type, _ = info[:3]
-            kv_info = info[3] if len(info) > 3 else None
 
             with self.get_data(i) as buff:
-                _kv_shape = self._get_kv_shape(
-                    use_full_kv_transfer,
-                    kv_shape,
-                    num_tokens,
-                    kv_info,
-                    self.preserve_shape,
+                _kv_shape = (
+                    tuple(kv_shape)
+                    if self.preserve_shape
+                    else self._get_kv_shape(
+                        use_full_kv_transfer, kv_shape, num_tokens, info[3]
+                    )
                 )
                 self.list_of_np_buff.append(
                     np.ndarray(_kv_shape, dtype=kv_type, buffer=buff)
@@ -253,15 +251,8 @@ class ShmBuffer:
         use_full_kv_transfer: bool,
         kv_shape: tuple,
         num_tokens: int,
-        kv_info: KVCacheInfo | KVCacheKind | None,
-        preserve_shape: bool = False,
+        kv_info: KVCacheInfo | KVCacheKind,
     ) -> tuple:
-        if preserve_shape:
-            # EC embeddings are fixed-size per image; dim0 is NOT a batch dim
-            # (e.g. (num_vision_tokens, hidden)). Preserve the shape verbatim.
-            return tuple(kv_shape)
-        if kv_info is None:
-            return (1,) + kv_shape[1:]
         kv_kind = kv_info.kv_kind if isinstance(kv_info, KVCacheInfo) else kv_info
         granularity = kv_info.granularity
         if not use_full_kv_transfer and granularity == KVGranularity.PARTIAL:

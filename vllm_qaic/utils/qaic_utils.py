@@ -37,6 +37,14 @@ class KVCacheTransformation(Enum):
     T4 = "T4"
 
 
+class KVCacheModelFamily(Enum):
+    """Supported model families with nonstandard KV layouts."""
+
+    GENERIC = "generic"
+    MINIMAX_M3 = "minimax_m3"
+    DEEPSEEK_V4 = "deepseek_v4"
+
+
 class KVCacheKind(Enum):
     """Simple enum class to store different type of kv$ supported on qaic"""
 
@@ -94,7 +102,8 @@ class KVCacheInfo:
         """DeepSeek rank-4 states fold the request row into axis 1, not CP."""
         return int(
             len(shape) == 4
-            and self.is_deepseek_v4(self.model_type, self.model_architectures)
+            and self.model_family(self.model_type, self.model_architectures)
+            == KVCacheModelFamily.DEEPSEEK_V4
         )
 
     @staticmethod
@@ -108,22 +117,72 @@ class KVCacheInfo:
         )
 
     @classmethod
+    def model_family(
+        cls, model_type: str | None, architectures: tuple[str, ...] | list[str] | None
+    ) -> KVCacheModelFamily:
+        names = cls._normalized_model_names(model_type, architectures)
+        if any("minimaxm3" in value for value in names):
+            return KVCacheModelFamily.MINIMAX_M3
+        if any("deepseekv4" in value for value in names):
+            return KVCacheModelFamily.DEEPSEEK_V4
+        return KVCacheModelFamily.GENERIC
+
+    @classmethod
     def is_minimax_m3(
         cls, model_type: str | None, architectures: tuple[str, ...] | list[str] | None
     ) -> bool:
-        return any(
-            "minimaxm3" in value
-            for value in cls._normalized_model_names(model_type, architectures)
+        return (
+            cls.model_family(model_type, architectures) == KVCacheModelFamily.MINIMAX_M3
         )
 
     @classmethod
     def is_deepseek_v4(
         cls, model_type: str | None, architectures: tuple[str, ...] | list[str] | None
     ) -> bool:
-        return any(
-            "deepseekv4" in value
-            for value in cls._normalized_model_names(model_type, architectures)
+        return (
+            cls.model_family(model_type, architectures)
+            == KVCacheModelFamily.DEEPSEEK_V4
         )
+
+    @classmethod
+    def is_kv_cache_binding(
+        cls,
+        binding_name: str,
+        model_family: KVCacheModelFamily,
+        *,
+        use_legacy_slicing_spec: bool,
+        generic_prefix: str,
+    ) -> bool:
+        name = binding_name.lower()
+        if model_family == KVCacheModelFamily.MINIMAX_M3:
+            return name.startswith(("past_key", "past_value", "index_key"))
+        if model_family == KVCacheModelFamily.DEEPSEEK_V4:
+            return cls._deepseek_kind(name, layer=0) is not None
+        if use_legacy_slicing_spec:
+            return binding_name.startswith(("past_key", "past_value", "index_key"))
+        return generic_prefix in binding_name
+
+    @classmethod
+    def _deepseek_kind(cls, name: str, layer: int) -> KVCacheKind | None:
+        if "sliding_window_kv" in name:
+            return KVCacheKind.SWA if layer < 2 else KVCacheKind.HCA0
+        if "actual_compressed_kv" in name:
+            return KVCacheKind.HCA1
+        if "compressor_kv_buffer" in name:
+            return KVCacheKind.HCA2
+        if "compressor_gate_buffer" in name:
+            return KVCacheKind.HCA3
+        if "local_kv_cache" in name:
+            return KVCacheKind.CSA0
+        if "compressed_kv_cache" in name:
+            return KVCacheKind.CSA1
+        if "indexer_kv_cache" in name:
+            return KVCacheKind.CSA2
+        if "compressor_kv_state" in name or "compressor_score_state" in name:
+            return KVCacheKind.CSA3
+        if "indexer_kv_state" in name or "indexer_score_state" in name:
+            return KVCacheKind.CSA4
+        return None
 
     @classmethod
     def classify(
@@ -144,34 +203,18 @@ class KVCacheInfo:
         layer = int(layer_text.split("_")[0])
         layer_types = layer_types or ()
 
-        if cls.is_minimax_m3(model_type, architectures):
+        model_family = cls.model_family(model_type, architectures)
+        if model_family == KVCacheModelFamily.MINIMAX_M3:
             if "index_key" in name:
                 return KVCacheKind.INDEX
             if "sparse" in layer_types[layer].lower():
                 return KVCacheKind.MSA
             return KVCacheKind.FA
 
-        if cls.is_deepseek_v4(model_type, architectures):
-            if "sliding_window_kv" in name:
-                # Flash exports SWA on layers 0/1 and HCA windows thereafter.
-                # This binding distinction does not require HF layer metadata.
-                return KVCacheKind.SWA if layer < 2 else KVCacheKind.HCA0
-            if "actual_compressed_kv" in name:
-                return KVCacheKind.HCA1
-            if "compressor_kv_buffer" in name:
-                return KVCacheKind.HCA2
-            if "compressor_gate_buffer" in name:
-                return KVCacheKind.HCA3
-            if "local_kv_cache" in name:
-                return KVCacheKind.CSA0
-            if "compressed_kv_cache" in name:
-                return KVCacheKind.CSA1
-            if "indexer_kv_cache" in name:
-                return KVCacheKind.CSA2
-            if "compressor_kv_state" in name or "compressor_score_state" in name:
-                return KVCacheKind.CSA3
-            if "indexer_kv_state" in name or "indexer_score_state" in name:
-                return KVCacheKind.CSA4
+        if model_family == KVCacheModelFamily.DEEPSEEK_V4:
+            kind = cls._deepseek_kind(name, layer)
+            if kind is not None:
+                return kind
         return KVCacheKind.FA
 
     @classmethod
@@ -194,12 +237,11 @@ class KVCacheInfo:
             architectures=architectures,
             layer_types=layer_types,
         )
-        is_m3 = cls.is_minimax_m3(model_type, architectures)
-        is_deepseek = cls.is_deepseek_v4(model_type, architectures)
+        model_family = cls.model_family(model_type, architectures)
         transformation = KVCacheTransformation.T0
-        if is_m3:
+        if model_family == KVCacheModelFamily.MINIMAX_M3:
             transformation = KVCacheTransformation.T1
-        elif is_deepseek:
+        elif model_family == KVCacheModelFamily.DEEPSEEK_V4:
             transformation = {
                 KVCacheKind.CSA0: KVCacheTransformation.T2,
                 KVCacheKind.CSA1: KVCacheTransformation.T3,
