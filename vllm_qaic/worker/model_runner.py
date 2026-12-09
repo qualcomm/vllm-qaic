@@ -2140,15 +2140,12 @@ class QaicModelRunnerAoT(GPUModelRunner):
         block_size = self.speculative_config.num_speculative_tokens + 1
         hidden_size = self.model.tlm_hidden_size
         decode_bsz = self.model.decode_bsz
-        _hs_info = self.model.get_io_shape_and_dtype(
+        _, self._dflash_hidden_dtype, _ = self.model.get_io_shape_and_dtype(
             self.model.tlm_hidden_states_name, is_input=False
         )
-        if _hs_info is None:
-            raise ValueError("DFlash target QPC is missing projected hidden states.")
         assert self.drafter is not None
         if hidden_size != self.drafter.hidden_size:
             raise ValueError("DFlash target/draft feature widths must match.")
-        self._dflash_hidden_dtype = _hs_info[1]
         self._tlm_hidden_buf = np.zeros(
             (decode_bsz, block_size, hidden_size), dtype=self._dflash_hidden_dtype
         )

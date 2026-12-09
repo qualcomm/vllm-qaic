@@ -153,6 +153,38 @@ def test_compile_only_exits_without_loading_dflash_draft(monkeypatch, dflash):
     runner._setup_dflash_hidden_capture.assert_not_called()
 
 
+@pytest.mark.parametrize("output_name", ["hidden_states", "target_hidden_states"])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+@pytest.mark.parametrize("batch_size", [1, 4])
+@pytest.mark.parametrize("draft_hidden_size", [8, 16])
+def test_dflash_hidden_capture_uses_qpc_metadata(
+    output_name, dtype, batch_size, draft_hidden_size
+):
+    binding = Mock(return_value=([4096], np.dtype(dtype), 8192))
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=15),
+        model=SimpleNamespace(
+            tlm_hidden_size=8,
+            decode_bsz=batch_size,
+            tlm_hidden_states_name=output_name,
+            get_io_shape_and_dtype=binding,
+        ),
+        drafter=SimpleNamespace(hidden_size=draft_hidden_size),
+    )
+    if draft_hidden_size != 8:
+        with pytest.raises(ValueError, match="feature widths must match"):
+            QaicModelRunnerAoT._setup_dflash_hidden_capture(runner)
+        assert not hasattr(runner, "_tlm_hidden_buf")
+    else:
+        QaicModelRunnerAoT._setup_dflash_hidden_capture(runner)
+        assert runner._tlm_hidden_buf.shape == (batch_size, 16, 8)
+        assert runner._tlm_hidden_buf.dtype == np.dtype(dtype)
+        assert runner._dflash_hidden_dtype == np.dtype(dtype)
+        assert not runner._tlm_hidden_buf.any()
+        assert runner._tlm_prefill_hidden_chunks == []
+    binding.assert_called_once_with(output_name, is_input=False)
+
+
 @pytest.mark.parametrize("prefill_seq_len", [16, 128])
 def test_normal_dflash_loads_target_then_draft(monkeypatch, prefill_seq_len):
     from vllm_qaic.model_loader import qaic
