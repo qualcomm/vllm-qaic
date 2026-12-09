@@ -295,8 +295,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         penalty_token_ids: list[tuple[list[int], list[int]]] | None = None,
     ) -> Queue | None:
         if is_prompt and getattr(self, "dflash_hybrid", False):
-            # A new prompt must not inherit a pending prefix from a reused cache slot.
-            self._dflash_prefix_positions[:, batch_indices] = -1
+            # _run_prefill clears prefixes; discard the old decode-slot mapping here.
             self._dflash_decode_slots = None
         if self.is_pooling_model and not self.is_multimodal_model:
             output = self._run_encode(prefill_cum_sum, input_ids, positions)

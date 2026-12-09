@@ -4,8 +4,7 @@
 # ------------------------------------------------------------------
 
 from contextlib import nullcontext
-from queue import Queue
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, call
 
 import numpy as np
@@ -33,6 +32,7 @@ def test_prefill_image_counter_reuses_storage_and_preserves_request(
     pending = []
     initial = np.array([[initial_value]], dtype=np.int64)
     output = np.array([[0]], dtype=np.int64)
+    decode_slots = np.array([1, 3])
     n_chunks = len(increments)
     n_tokens = 4 * n_chunks
 
@@ -49,6 +49,10 @@ def test_prefill_image_counter_reuses_storage_and_preserves_request(
         pending[index][...] = seen[index][1] + increments[index % n_chunks]
 
     model = SimpleNamespace(
+        is_pooling_model=False,
+        is_multimodal_model=True,
+        disagg_producer_en=False,
+        disagg_serving_en=False,
         prefill_seq_len=4,
         include_sampler=False,
         uses_mrope=False,
@@ -58,6 +62,7 @@ def test_prefill_image_counter_reuses_storage_and_preserves_request(
         is_dflash_vlm=dflash,
         dflash_hybrid=hybrid,
         _dflash_prefix_positions=np.full((4, 4, 16), 17, dtype=np.int64),
+        _dflash_decode_slots=decode_slots,
         comp_ctx_lengths_prefill=None,
         _prefill_hidden_scratch=None,
         use_async_scheduling=False,
@@ -68,15 +73,16 @@ def test_prefill_image_counter_reuses_storage_and_preserves_request(
             complete_inf=complete,
         ),
     )
+    model._run_prefill = MethodType(QaicCausalLM._run_prefill, model)
     # Two requests share the default MM buffers; neither may inherit the
     # previous request's final cursor, for either odd or even chunk counts.
-    QaicCausalLM._run_prefill(
+    QaicCausalLM.forward(
         model,
         input_ids=np.zeros(2 * n_tokens, dtype=np.int64),
         positions=np.tile(np.arange(n_tokens), 2),
         batch_indices=np.array([2, 0]),
         prefill_cum_sum=np.array([n_tokens, 2 * n_tokens]),
-        pending_exec_queue=Queue(),
+        is_prompt=True,
         logits=None,
         mm_kwargs_list=[{"image_idx": initial, "image_idx_output": output}] * 2,
     )
@@ -89,6 +95,7 @@ def test_prefill_image_counter_reuses_storage_and_preserves_request(
     assert initial.item() == initial_value
     assert np.all(model._dflash_prefix_positions[:, [1, 3]] == 17)
     assert np.all(model._dflash_prefix_positions[:, [0, 2]] == (-1 if hybrid else 17))
+    assert model._dflash_decode_slots is (None if hybrid else decode_slots)
     if dflash:
         assert seen[0][0] is not seen[n_chunks][0]
         for start in (0, n_chunks):
