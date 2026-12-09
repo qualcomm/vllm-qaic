@@ -1565,9 +1565,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
             if self.max_decode_tokens > 1:
                 padding_mask = decode_input_ids == -1
                 if self.speculative_config.use_dflash():
+                    assert self.signal_num_scheduled_tokens is not None, (
+                        "DFlash decode requires initialized "
+                        "signal_num_scheduled_tokens."
+                    )
                     # Token-table padding may contain rejected or previous-request IDs.
                     query_positions = self.query_pos.np[: self.num_decode_tokens]
-                    scheduled_tokens = self.signal_num_scheduled_tokens[  # type: ignore[index]
+                    scheduled_tokens = self.signal_num_scheduled_tokens[
                         : self.num_decodes
                     ]
                     decode_limits = np.repeat(scheduled_tokens, self.active_k + 1)

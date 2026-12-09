@@ -19,8 +19,9 @@ from vllm_qaic.worker.model_runner import QaicModelRunnerAoT
 )
 @pytest.mark.parametrize("signal_count", [1, 7, 16])
 @pytest.mark.parametrize("method", ["dflash", "draft_model", "ngram"])
+@pytest.mark.parametrize("missing_signal", [False, True])
 def test_decode_padding_ignores_stale_positive_token_ids(
-    monkeypatch, uses_mrope, with_prefill, signal_count, method
+    monkeypatch, uses_mrope, with_prefill, signal_count, method, missing_signal
 ):
     block_size, ctx_len = 16, 4096
     num_decodes = 1 if uses_mrope else 2
@@ -142,6 +143,16 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         "_calc_mrope_positions",
     ):
         setattr(runner, name, MethodType(getattr(QaicModelRunnerAoT, name), runner))
+    if missing_signal:
+        prepare = runner._prepare_qaic_inputs
+
+        def prepare_without_signal(*args):
+            metadata = prepare(*args)
+            # Exercise the execute_model invariant after normal input preparation.
+            runner.signal_num_scheduled_tokens = None
+            return metadata
+
+        runner._prepare_qaic_inputs = prepare_without_signal
     monkeypatch.setattr(
         runner_module, "set_forward_context", lambda *a, **kw: nullcontext()
     )
@@ -155,6 +166,14 @@ def test_decode_padding_ignores_stale_positive_token_ids(
         num_scheduled_tokens=dict(zip(req_ids, counts, strict=True)),
         scheduled_spec_decode_tokens={},
     )
+    if missing_signal and method == "dflash":
+        with pytest.raises(
+            AssertionError,
+            match="DFlash decode requires initialized signal_num_scheduled_tokens",
+        ):
+            QaicModelRunnerAoT.execute_model(runner, scheduler)
+        assert not calls
+        return
     QaicModelRunnerAoT.execute_model(runner, scheduler)
 
     decode = next(call for call in calls if not call["is_prompt"])
