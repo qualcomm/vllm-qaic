@@ -303,7 +303,13 @@ def test_vlm_batched_target_requires_cache_slot_input(model_type):
 
 
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
-def test_batched_hybrid_decode_keeps_request_slots_and_masks_idle_rows(model_type):
+@pytest.mark.parametrize(
+    "valid_tokens",
+    [(16, 16), (1, 9), (9, 1), (0, 16), (16, 0), (0, 0), (9, 16), (16, 9)],
+)
+def test_batched_hybrid_decode_keeps_request_slots_and_masks_idle_rows(
+    model_type, valid_tokens
+):
     model = _vlm_model(model_type, batch_size=4)
     QaicMultiModal._load_multimodal(model)
     model.active_k = 15
@@ -324,9 +330,16 @@ def test_batched_hybrid_decode_keeps_request_slots_and_masks_idle_rows(model_typ
     previous = model._dflash_prefix_positions.copy()
     ids = np.arange(100, 132).reshape(2, 16)
     positions = np.tile(np.stack([np.arange(20, 36), np.arange(60, 76)]), (4, 1, 1))
+    for row, count in enumerate(valid_tokens):
+        positions[:, row, count:] = -1
     buffers = {name: feeds[name] for name in ("input_ids", "position_ids")}
 
     def run_decode(ids, positions, slots):
+        logits = np.arange(4 * 16 * 32, dtype=np.float32).reshape(4, 16, 32)
+        expected_logits = logits.copy()
+        for row, count in enumerate((positions[0] >= 0).sum(axis=1)):
+            if 0 < count < 16:
+                expected_logits[row, :count] = logits[row, -count:]
         with patch(
             "numpy.concatenate", side_effect=AssertionError("Use decode buffers")
         ):
@@ -335,8 +348,9 @@ def test_batched_hybrid_decode_keeps_request_slots_and_masks_idle_rows(model_typ
                 ids.reshape(-1),
                 positions.reshape(4, -1),
                 np.array(slots),
-                np.zeros((4, 16, 32), dtype=np.float32),
+                logits,
             )
+        np.testing.assert_array_equal(logits, expected_logits)
         for name, buffer in buffers.items():
             assert feeds[name] is buffer
 
@@ -351,8 +365,11 @@ def test_batched_hybrid_decode_keeps_request_slots_and_masks_idle_rows(model_typ
     )
     assert np.all(feeds["position_ids"][:, 2:] == -1)
     assert feeds["cache_commit"].item() == 0
-    QaicMultiModal.queue_dflash_prefix(model, [[1] * 3, [1] * 7])
-    for row, (slot, count) in enumerate([(2, 3), (0, 7)]):
+    accepted_counts = [min(3, valid_tokens[0]), min(7, valid_tokens[1])]
+    QaicMultiModal.queue_dflash_prefix(
+        model, [[1] * count for count in accepted_counts]
+    )
+    for row, (slot, count) in enumerate(zip([2, 0], accepted_counts, strict=True)):
         np.testing.assert_array_equal(model._dflash_prefix_ids[slot], ids[row])
         np.testing.assert_array_equal(
             model._dflash_prefix_positions[:, slot, :count], positions[:, row, :count]

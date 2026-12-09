@@ -1403,6 +1403,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             valid_counts = (decode_positions[0, :num_decodes, prefix_len:] >= 0).sum(
                 axis=1
             )
+            # Batched rows may have different lengths. Copy only partial rows,
+            # one at a time, to avoid a batch-sized logits temporary; the
+            # source and destination slices can overlap.
             for row, count in enumerate(valid_counts):
                 if logits is not None and 0 < count < mdt:
                     logits[row, :count] = logits[row, -count:].copy()
