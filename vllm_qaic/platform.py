@@ -848,6 +848,12 @@ class QaicPlatform(Platform):
                 scheduler_config.max_num_batched_tokens = getattr(
                     model_config.hf_config, "max_source_positions", 1500
                 )
+            elif model_config.hf_config.model_type == "cohere_asr":
+                # Keep the configured encoder budget; decoder prefill length
+                # does not describe the number of audio feature frames.
+                assert not scheduler_config.enable_chunked_prefill, (
+                    "Cohere ASR requires chunked prefill to be disabled."
+                )
             else:
                 # Prefill chunk length comes solely from
                 # override_qaic_config["prefill_seq_len"]; when unset, default to

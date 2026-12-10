@@ -2226,6 +2226,12 @@ class QaicModelRunnerAoT(GPUModelRunner):
         if self.model.is_vision_encoder:
             return
 
+        is_encoder_decoder = self.model_config.is_encoder_decoder
+        if is_encoder_decoder:
+            decoder_start_token_id = self.model.config.decoder_start_token_id
+            if decoder_start_token_id is None:
+                decoder_start_token_id = self.model.config.bos_token_id
+
         # Decode (SpD-aware: allocate max_decode_tokens per request)
         decode_bsz = self.model.decode_bsz
         decode_num_tokens = decode_bsz * self.max_decode_tokens
@@ -2234,6 +2240,9 @@ class QaicModelRunnerAoT(GPUModelRunner):
             decode_positions = np.array([[0] * decode_bsz] * 4, dtype=np.int64)
         else:
             decode_positions = np.array([0] * decode_num_tokens, dtype=np.int64)
+        if is_encoder_decoder:
+            decode_input_ids.fill(decoder_start_token_id)
+            decode_positions.fill(self.model.prefill_seq_len)
         decode_block_ids = np.arange(decode_bsz, dtype=np.int64)
         if "block_table" in self.model.session.input_names:
             decode_block_table = np.zeros(
@@ -2258,7 +2267,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
         decode_logits = self.create_logits_np(
             self.model.decode_bsz, self.model.vocab_size, self.max_decode_tokens
         )
-        self.model(
+        decode_inputs = dict(
             input_ids=decode_input_ids,
             positions=decode_positions,
             batch_indices=decode_block_ids,
@@ -2271,13 +2280,20 @@ class QaicModelRunnerAoT(GPUModelRunner):
             block_table=decode_block_table,
             slot_id=decode_slot_ids,
         )
+        if not is_encoder_decoder:
+            self.model(**decode_inputs)
 
         # Prefill
         prefill_bsz = self.model.prefill_bsz
         prefill_seq_len = self.model.prefill_seq_len
-        prefill_input_ids = self.input_batch.token_ids_cpu[
-            :prefill_bsz, :prefill_seq_len
-        ].flatten()
+        if is_encoder_decoder:
+            prefill_input_ids = np.full(
+                prefill_bsz * prefill_seq_len, decoder_start_token_id, dtype=np.int64
+            )
+        else:
+            prefill_input_ids = self.input_batch.token_ids_cpu[
+                :prefill_bsz, :prefill_seq_len
+            ].flatten()
         if self.uses_mrope:
             prefill_positions = np.tile(
                 self.arange_np[:prefill_seq_len], (4, prefill_bsz, 1)
@@ -2300,7 +2316,14 @@ class QaicModelRunnerAoT(GPUModelRunner):
             prefill_lora_ids = np.arange(prefill_bsz, dtype=np.int64)
         mm_kwargs_list = None
         if self.model.is_multimodal_model and self.model.default_mm_kwargs:
-            mm_kwargs_list = [self.model.default_mm_kwargs] * prefill_bsz
+            prefill_mm_kwargs = self.model.default_mm_kwargs
+            if is_encoder_decoder and "input_features" in self.model.mm_input_info:
+                # Encoder prefill needs its full binding, not the one-frame
+                # decode default. Preserve any valid-length input unchanged.
+                shape, dtype = self.model.mm_input_info["input_features"]
+                prefill_mm_kwargs = dict(prefill_mm_kwargs)
+                prefill_mm_kwargs["input_features"] = np.zeros(shape, dtype=dtype)
+            mm_kwargs_list = [prefill_mm_kwargs] * prefill_bsz
 
         prefill_sampling_params = (
             self._dummy_ods_sampling_params(prefill_bsz)
@@ -2323,7 +2346,15 @@ class QaicModelRunnerAoT(GPUModelRunner):
         )
 
         if self.use_async_scheduling:
-            self.complete_all_inf(pending_prefill_exec_queue, decode_bsz)
+            self.complete_all_inf(
+                pending_prefill_exec_queue,
+                0 if is_encoder_decoder else decode_bsz,
+            )
+        if is_encoder_decoder:
+            # Populate retained encoder state before cached decode reads it.
+            self.model(**decode_inputs)
+            if self.use_async_scheduling:
+                self.complete_all_inf(None, decode_bsz)
 
     def _gather_mm_embeddings(
         self,
@@ -2452,7 +2483,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
 
     def get_supported_generation_tasks(self) -> list[GenerationTask]:
         supported_tasks = list[GenerationTask]()
-        if self.model.config.model_type == "whisper":
+        if self.model.config.model_type in ("whisper", "cohere_asr"):
             supported_tasks.append("transcription")
         else:
             supported_tasks.append("generate")

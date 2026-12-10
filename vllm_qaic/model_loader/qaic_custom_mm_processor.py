@@ -19,6 +19,7 @@ from transformers import __version__ as _transformers_version
 from transformers.image_processing_utils import select_best_resolution
 from transformers.image_transforms import group_images_by_shape, reorder_images
 from transformers.image_utils import SizeDict
+from transformers.models.cohere_asr import CohereAsrFeatureExtractor
 from transformers.models.qwen2_5_vl import Qwen2_5_VLProcessor
 from transformers.models.qwen3_vl import Qwen3VLProcessor
 from transformers.processing_utils import ProcessorMixin
@@ -29,6 +30,12 @@ from transformers.utils.import_utils import (
 )
 
 from vllm_qaic.logger import init_logger
+from vllm.model_executor.models.cohere_asr import (
+    CohereASRDummyInputsBuilder,
+    CohereASRMultiModalProcessor,
+    CohereASRProcessingInfo,
+    CohereAsrForConditionalGeneration,
+)
 from vllm.model_executor.models.gemma3_mm import (
     Gemma3DummyInputsBuilder,
     Gemma3ForConditionalGeneration,
@@ -90,6 +97,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdateDetails,
     cached_encode,
 )
+from vllm.transformers_utils.processors.cohere_asr import CohereASRProcessor
 
 logger = init_logger(__name__)
 try:
@@ -154,6 +162,77 @@ if not getattr(
         _qaic_gemma4_process_video_input
     )
     Gemma4ForConditionalGeneration._qaic_memory_info_patch_installed = True
+
+
+class QaicCohereASRFeatureExtractor(CohereAsrFeatureExtractor):
+    """Expose vLLM sizing metadata while retaining native HF extraction."""
+
+    @property
+    def max_duration(self) -> float:
+        return self.max_audio_clip_s
+
+    def get_seq_len(self, num_samples: int) -> torch.Tensor:
+        # Native HF's valid-frame count, not the physical STFT feature width.
+        return torch.floor_divide(
+            torch.as_tensor(num_samples) + self.n_fft // 2 * 2 - self.n_fft,
+            self.hop_length,
+        ).to(torch.long)
+
+
+class QaicCohereASRProcessor(CohereASRProcessor):
+    """Adapt native HF audio fields before vLLM handles output dtype/device."""
+
+    feature_extractor_class = "CohereAsrFeatureExtractor"
+
+    def __call__(
+        self,
+        text=None,
+        audio=None,
+        sampling_rate=None,
+        return_tensors=None,
+        **kwargs,
+    ) -> BatchFeature:
+        output = super().__call__(
+            text=text,
+            audio=audio,
+            sampling_rate=sampling_rate,
+            return_tensors=return_tensors,
+            **kwargs,
+        )
+        if "input_features" in output:
+            if output["input_features"].shape[0] != 1:
+                raise ValueError(
+                    "QAIC Cohere ASR supports one audio chunk per request. "
+                    "Split long audio into separate requests."
+                )
+            output["input_features"] = output["input_features"].swapaxes(1, 2)
+            output["length"] = output.pop("attention_mask").sum(axis=-1)
+            output.pop("audio_chunk_index", None)
+        return output
+
+
+class QaicCohereASRProcessingInfo(CohereASRProcessingInfo):
+    def get_hf_processor(self, **kwargs: object) -> QaicCohereASRProcessor:
+        # Like upstream Cohere, cache one processor; request kwargs are handled
+        # by the inherited processor call, not by extractor initialization.
+        if not hasattr(self, "_cached_hf_processor"):
+            model_config = self.ctx.model_config
+            feature_extractor = QaicCohereASRFeatureExtractor.from_pretrained(
+                model_config.model,
+                revision=model_config.revision,
+                trust_remote_code=False,
+            )
+            feature_extractor.max_audio_clip_s = self.get_hf_config().max_audio_clip_s
+            self._cached_hf_processor = QaicCohereASRProcessor(
+                feature_extractor=feature_extractor,
+                tokenizer=self.ctx.tokenizer,
+            )
+        return self._cached_hf_processor
+
+    def get_feature_extractor(self, **kwargs: object) -> QaicCohereASRFeatureExtractor:
+        feature_extractor = self.get_hf_processor(**kwargs).feature_extractor
+        assert isinstance(feature_extractor, QaicCohereASRFeatureExtractor)
+        return feature_extractor
 
 
 class QaicGemma3MultiModalProcessor(Gemma3MultiModalProcessor):
@@ -748,6 +827,12 @@ class QaicQwen3_5MoeProcessingInfo(QaicQwen3VLProcessingInfo, Qwen3_5MoeProcessi
 
 def register_qaic_custom_mm_processor(model_type: str):
     MODEL_PROCESSOR_MAP = {
+        "cohere_asr": (
+            CohereASRMultiModalProcessor,
+            QaicCohereASRProcessingInfo,
+            CohereASRDummyInputsBuilder,
+            CohereAsrForConditionalGeneration,
+        ),
         "qwen2_5_vl": (
             QaicQwen2_5_VLMultiModalProcessor,
             QaicQwen2_5_VLProcessingInfo,

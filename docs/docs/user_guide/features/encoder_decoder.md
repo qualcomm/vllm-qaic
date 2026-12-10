@@ -1,6 +1,6 @@
 # Encoder-Decoder Models
 
-QAIC supports encoder-decoder architectures, primarily Whisper for audio transcription.
+QAIC supports encoder-decoder architectures for audio transcription.
 
 ## Whisper
 
@@ -56,3 +56,53 @@ for output in outputs:
     - Currently validated for Whisper family
     - Continuous batching not supported
     - Encoder context length determined at compilation time
+
+## Cohere ASR
+
+Cohere Transcribe runs through vLLM's OpenAI-compatible transcription endpoint.
+This initial integration supports one transcription at a time (batch size 1).
+Use `CohereLabs/cohere-transcribe-03-2026` for the multilingual model or
+`CohereLabs/cohere-transcribe-arabic-07-2026` for the separately trained Arabic
+model.
+
+Serve the model:
+
+```bash
+vllm serve CohereLabs/cohere-transcribe-03-2026 \
+  --hf-overrides '{"max_source_positions":438}' \
+  --max-num-seqs 1 \
+  --max-model-len 512 \
+  --max-num-batched-tokens 3504 \
+  --limit-mm-per-prompt '{"audio":1}' \
+  --mm-processor-cache-gb 0 \
+  --no-enable-prefix-caching \
+  --no-async-scheduling \
+  --additional-config '{"device_group":[0],"override_qaic_config":{"num_cores":8,"task":"transcription"}}'
+```
+
+Transcribe an audio file with the included client:
+
+```bash
+python examples/qaic_cohere_asr.py \
+  --file-path /path/to/audio.wav \
+  --language en
+```
+
+For Arabic, serve
+`CohereLabs/cohere-transcribe-arabic-07-2026` and pass that same model name with
+`--model` to the client together with `--language ar`. The endpoint selects the
+language-specific decoder prefix; callers should not construct model prompts.
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `max_num_seqs` | `1` | Maximum number of concurrent transcriptions |
+| `max_model_len` | `512` | Maximum decoder sequence length in tokens |
+| `max_num_batched_tokens` | `3504` | Maximum scheduling token budget per iteration |
+| `hf_overrides` | `{"max_source_positions": 438}` | Override the maximum number of subsampled encoder positions |
+| `limit_mm_per_prompt` | `{"audio": 1}` | One audio input per transcription request |
+| `num_cores` | `8` | Number of AI 100 cores used for compilation |
+
+!!! warning "Constraints"
+    - AOT mode only
+    - Batch size 1 only
+    - Continuous batching is not supported
