@@ -703,9 +703,24 @@ class QAICInferenceSession:
         assert status == qaicrt.QStatus.QS_SUCCESS, "Failed to setDataWithSlices"
         return buffers
 
+    def _check_position_ids_rank(self, buffer: np.ndarray, binding_index: int) -> None:
+        binding_dims = list(self.bindings[binding_index].dims)
+        if buffer.ndim == len(binding_dims) and (
+            buffer.ndim != 3 or buffer.shape[0] == binding_dims[0]
+        ):
+            return
+        raise ValueError(
+            f"position_ids has shape {tuple(buffer.shape)} but the QPC binding "
+            f"expects {len(binding_dims)} dims {binding_dims}. The compiled QPC "
+            "and the position ids generated for this model do not match; "
+            "re-export and recompile the QPC for this model config."
+        )
+
     def _make_inputs_contiguous(self, inputs: dict) -> None:
         for name, buffer in inputs.items():
             binding_index = self.binding_index_map.get(name)
+            if name == "position_ids" and binding_index is not None:
+                self._check_position_ids_rank(buffer, binding_index)
             if (
                 binding_index is not None
                 and BFLOAT16_TYPE is not None
