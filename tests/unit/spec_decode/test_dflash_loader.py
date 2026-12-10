@@ -157,10 +157,13 @@ def test_compile_only_exits_without_loading_dflash_draft(monkeypatch, dflash):
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("draft_hidden_size", [8, 16])
+@pytest.mark.parametrize("missing_output", [False, True])
 def test_dflash_hidden_capture_uses_qpc_metadata(
-    output_name, dtype, batch_size, draft_hidden_size
+    output_name, dtype, batch_size, draft_hidden_size, missing_output
 ):
-    binding = Mock(return_value=([4096], np.dtype(dtype), 8192))
+    binding = Mock(
+        return_value=None if missing_output else ([4096], np.dtype(dtype), 8192)
+    )
     runner = SimpleNamespace(
         speculative_config=SimpleNamespace(num_speculative_tokens=15),
         model=SimpleNamespace(
@@ -171,7 +174,11 @@ def test_dflash_hidden_capture_uses_qpc_metadata(
         ),
         drafter=SimpleNamespace(hidden_size=draft_hidden_size),
     )
-    if draft_hidden_size != 8:
+    if missing_output:
+        with pytest.raises(ValueError, match="missing projected hidden states"):
+            QaicModelRunnerAoT._setup_dflash_hidden_capture(runner)
+        assert not hasattr(runner, "_tlm_hidden_buf")
+    elif draft_hidden_size != 8:
         with pytest.raises(ValueError, match="feature widths must match"):
             QaicModelRunnerAoT._setup_dflash_hidden_capture(runner)
         assert not hasattr(runner, "_tlm_hidden_buf")

@@ -208,6 +208,23 @@ docker run --rm -it --network host \
     an exact multiple of the DLM's `block_size`, since prefill chunks are fanned
     out into `block_size`-sized sub-blocks for the DLM.
 
+### Explicit Compilation Settings
+
+DFlash and DFlash2 preserve the shared depth-first compilation default. Set
+`aic_enable_depth_first` explicitly in the target and draft overrides when
+disabling it; the loader does not silently change it for VLMs.
+
+Compiler precision and ONNX-subfunction settings are also explicit. For a
+DFlash2 draft, use `node_precision_info=True` and
+`use_onnx_subfunctions=False` in `draft_override_qaic_config`. For a Gemma4
+target, use `node_precision_info=True` and `use_onnx_subfunctions=True` in
+`override_qaic_config`; FP32 precision overrides prevent FP16 overflow.
+The VLM example supplies these settings directly.
+
+Checkpoint identifiers, target feature-layer IDs, and DFlash2 block-size
+metadata remain automatically wired into QEfficient transforms. These are
+required model inputs, not compiler-performance overrides.
+
 ## Core Allocation
 
 On a Cloud AI 100 Ultra card (4 QIDs, 16 cores per QID), cores are split between the target model (TLM) and draft model (DLM) on each QID:

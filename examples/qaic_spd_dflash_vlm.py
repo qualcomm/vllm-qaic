@@ -57,10 +57,10 @@ def main(argv: list[str] | None = None) -> None:
     vision_devices = [8, 9, 10, 11]
     target_config = AutoConfig.from_pretrained(tlm_repo)
     draft_config = AutoConfig.from_pretrained(dlm_repo)
+    is_dflash2 = "DFlash2DraftModel" in (
+        getattr(draft_config, "architectures", None) or []
+    )
     if args.enable_thinking is None:
-        is_dflash2 = "DFlash2DraftModel" in (
-            getattr(draft_config, "architectures", None) or []
-        )
         args.enable_thinking = (
             target_config.model_type in {"qwen3_5", "qwen3_5_moe"} and not is_dflash2
         )
@@ -121,6 +121,8 @@ def main(argv: list[str] | None = None) -> None:
         "device_group": tlm_devices,
         "num_cores": args.tlm_cores,
     }
+    if target_config.model_type == "gemma4":
+        target_compile.update(node_precision_info=True, use_onnx_subfunctions=True)
     if target_config.model_type in {"qwen3_5", "qwen3_5_moe"}:
         # One target slot does not need continuous-batching cache indexing.
         target_compile["pretrained_extra_args"] = {"continuous_batching": False}
@@ -138,6 +140,8 @@ def main(argv: list[str] | None = None) -> None:
         "mxint8_kv_cache": True,
         "mos": 1,
     }
+    if is_dflash2:
+        draft_compile.update(node_precision_info=True, use_onnx_subfunctions=False)
     for options, qpc_path in (
         (target_compile, args.tlm_qpc),
         (draft_compile, args.dlm_qpc),

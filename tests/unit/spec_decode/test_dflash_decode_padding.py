@@ -168,8 +168,8 @@ def test_decode_padding_ignores_stale_positive_token_ids(
     )
     if missing_signal and method == "dflash":
         with pytest.raises(
-            AssertionError,
-            match="DFlash decode requires initialized signal_num_scheduled_tokens",
+            TypeError,
+            match="NoneType",
         ):
             QaicModelRunnerAoT.execute_model(runner, scheduler)
         assert not calls

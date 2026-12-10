@@ -28,8 +28,9 @@ from vllm_qaic.model_loader.qaic import _get_qaic_compile_config
     ],
 )
 @pytest.mark.parametrize("batch_size", [1, 2, 4, 8])
-def test_subfunction_policy_is_specific_to_dflash_gemma4(
-    monkeypatch, role, dflash, model_type, moe, batch_size
+@pytest.mark.parametrize("compiler_options", [None, False, True])
+def test_compile_options_preserve_explicit_overrides(
+    monkeypatch, role, dflash, model_type, moe, batch_size, compiler_options
 ):
     monkeypatch.setattr(
         "vllm_qaic.model_loader.qaic.QAIC_DEVICE_CONFIG",
@@ -68,6 +69,12 @@ def test_subfunction_policy_is_specific_to_dflash_gemma4(
             }
         },
     )
+    if compiler_options is not None:
+        config.additional_config["override_qaic_config"].update(
+            node_precision_info=compiler_options,
+            use_onnx_subfunctions=compiler_options,
+            aic_enable_depth_first=compiler_options,
+        )
     if dflash:
         config.additional_config["dflash_cfg"] = {
             "block_size": 16,
@@ -78,13 +85,15 @@ def test_subfunction_policy_is_specific_to_dflash_gemma4(
         }
     result = _get_qaic_compile_config(config, "target" if dflash else "default")
     assert "continuous_batching" not in result.cfg
-    assert bool(result.cfg.get("use_onnx_subfunctions")) == (
-        dflash and model_type == "gemma4"
+    assert bool(result.cfg.get("use_onnx_subfunctions")) == bool(compiler_options)
+    assert result.cfg["aic_enable_depth_first"] is (
+        True if compiler_options is None else compiler_options
     )
-    if dflash and model_type == "gemma4":
-        assert result.cfg["node_precision_info"] is True
+    if compiler_options is None:
+        assert "node_precision_info" not in result.cfg
+    else:
+        assert result.cfg["node_precision_info"] is compiler_options
     if dflash:
-        assert result.cfg["aic_enable_depth_first"] is not is_vlm
         assert result.qaic_config["target_layer_ids"] == [1, 3]
         if is_vlm:
             assert result.cfg["split_model_io"] is True
@@ -94,4 +103,4 @@ def test_subfunction_policy_is_specific_to_dflash_gemma4(
         config.kv_transfer_config = None
         draft = _get_qaic_compile_config(config, "draft")
         assert "continuous_batching" not in draft.cfg
-        assert not draft.cfg.get("use_onnx_subfunctions", False)
+        assert bool(draft.cfg.get("use_onnx_subfunctions")) == bool(compiler_options)

@@ -1212,7 +1212,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     # position).
                     chunk_inputs["num_logits_to_keep"] = np.array([[1]], dtype=np.int64)
 
-                # DFlash: bind per-chunk hidden-states output buffers for the DLM.
+                # Bind DFlash features using the QPC's exported output name,
+                # which may be target_hidden_states rather than hidden_states.
+                # Use per-chunk buffers for the DLM or scratch storage when
+                # no caller consumes the exported features.
                 if tlm_prefill_hidden_chunks is not None:
                     chunk_inputs[self.tlm_hidden_states_name] = (
                         tlm_prefill_hidden_chunks[_dflash_chunk_idx]
@@ -1837,9 +1840,12 @@ def _derive_dflash_config(vllm_config) -> None:
             f"{spec_config.num_speculative_tokens} and block_size {block_size}."
         )
     # Validated here (before the TLM compiles) rather than in the DLM proposer.
-    tlm_prefill_seq_len = int(
-        (additional_config.get("override_qaic_config") or {}).get("prefill_seq_len", 0)
+    tlm_prefill_seq_len = (additional_config.get("override_qaic_config") or {}).get(
+        "prefill_seq_len", 0
     )
+    if isinstance(tlm_prefill_seq_len, (list, tuple)):
+        raise ValueError("DFlash requires a single integer prefill_seq_len.")
+    tlm_prefill_seq_len = int(tlm_prefill_seq_len)
     if tlm_prefill_seq_len <= 0 or tlm_prefill_seq_len % block_size != 0:
         raise ValueError(
             "DFlash requires a TLM prefill_seq_len that is a positive multiple of "
@@ -2292,13 +2298,13 @@ def get_hf_model(
             _eagle_inner.architectures = hf_config.architectures
         hf_config = _eagle_inner
     if hf_config.model_type in _CONFIG_REGISTRY or not is_json_serializable(hf_config):
-        # If vllm uses a custom model config class,
-        # convert it back to the transformers config class
+        # Convert vLLM's custom config to the native Transformers class
+        # before passing it to QEfficient.
         import transformers
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
         config_cls = transformers.AutoConfig
-        # AutoConfig may have been overridden by vLLM's compatibility registry.
+        # vLLM overrides AutoConfig mappings at config parse time.
         if hf_config.model_type in _CONFIG_REGISTRY:
             config_name = CONFIG_MAPPING_NAMES.get(hf_config.model_type)
             if config_name is not None:
@@ -2543,7 +2549,7 @@ def _get_qaic_compile_config(
         "mxfp6_matmul": mxfp6_en,
         "mxint8_kv_cache": mxint8_en,
         "num_speculative_tokens": None,
-        "aic_enable_depth_first": not is_dflash_vlm,
+        "aic_enable_depth_first": True,
         "mos": -1,
         "prefill_only": prefill_only,
         "compile_only": False,
@@ -2741,8 +2747,6 @@ def _get_qaic_compile_config(
             if dflash_cfg.get("is_dflash2"):
                 # Phase one uses the existing argmax proposer, without top-k rescoring.
                 qaic_config["dflash_emit_selector_hidden"] = False
-                cfg["node_precision_info"] = True
-                cfg["use_onnx_subfunctions"] = False
             if is_dflash_vlm:
                 # DFlashDLMTransform copies TLM embeddings into the draft; VLM
                 # checkpoints use this key instead of model.embed_tokens.weight.
@@ -2757,17 +2761,10 @@ def _get_qaic_compile_config(
                 qaic_config["dflash_block_size"] = dflash_cfg["block_size"]
             model_type = vllm_config.model_config.hf_config.model_type
             if is_dflash_vlm:
-                # Export Gemma4 decoder blocks as subfunctions
-                # to avoid the slow flattened path with generated FP32 overrides.
-                cfg["use_onnx_subfunctions"] = model_type == "gemma4"
                 cfg["split_model_io"] = True
                 cfg.pop("num_speculative_tokens", None)
                 # Image features remain resident while language chunks advance.
                 cfg.pop("vision_size", None)
-            if model_type == "gemma4":
-                # Use FP32 for Gemma4 nodes that can overflow in FP16.
-                # QEfficient excludes MatMul from these precision overrides.
-                cfg["node_precision_info"] = True
             if model_type in {"qwen3_5", "qwen3_5_moe"}:
                 block_size = dflash_cfg["block_size"]
                 if block_size < 2 or block_size & (block_size - 1):

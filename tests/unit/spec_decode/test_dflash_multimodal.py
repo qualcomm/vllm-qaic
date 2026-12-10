@@ -11,7 +11,11 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from vllm_qaic.model_loader.qaic import UINT16_MAX, QaicCausalLM
+from vllm_qaic.model_loader.qaic import (
+    UINT16_MAX,
+    QaicCausalLM,
+    _derive_dflash_config,
+)
 from vllm_qaic.model_loader.qaic_multimodal import QaicMultiModal
 from vllm_qaic.platform import QaicPlatform
 
@@ -224,6 +228,9 @@ def _vlm_model(model_type="qwen3_vl", missing_phase=None, batch_size=1):
     model._load_multimodal_dflash_vlm = MethodType(
         QaicMultiModal._load_multimodal_dflash_vlm, model
     )
+    model._validate_dflash_vlm_qpc = MethodType(
+        QaicMultiModal._validate_dflash_vlm_qpc, model
+    )
     model._load_multimodal_dflash_hybrid = MethodType(
         QaicMultiModal._load_multimodal_dflash_hybrid, model
     )
@@ -434,6 +441,20 @@ def test_vlm_requires_vocabulary_logits(shapes):
         QaicMultiModal._load_multimodal(model)
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("batch_size", [1, 2, 4, 8])
+def test_hybrid_requires_block_sized_verification_logits(model_type, batch_size):
+    model = _vlm_model(model_type, batch_size=batch_size)
+    original = model.session.get_bindings_shapes
+    model.session.get_bindings_shapes = lambda names: (
+        {"logits": [[1, 1, 32], [batch_size, 32, 32]]}
+        if names == ["logits"]
+        else original(names)
+    )
+    with pytest.raises(ValueError, match="block-sized verification logits"):
+        QaicMultiModal._load_multimodal(model)
+
+
 @pytest.mark.parametrize("name", ["past_key.0", "past_key.0_RetainedState"])
 @pytest.mark.parametrize("ctx_len", [512, 4096])
 @pytest.mark.parametrize("headroom", [-1, 0])
@@ -470,10 +491,28 @@ def test_qwen35_requires_state_bindings_and_hidden_buffer(model_type, missing):
 
 @pytest.mark.parametrize("length", [[128], (128,)])
 def test_vlm_rejects_multiple_prefill_lengths(length):
-    model = _vlm_model()
-    model.prefill_seq_len = length
+    config = SimpleNamespace(
+        additional_config={"override_qaic_config": {"prefill_seq_len": length}},
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=15,
+            target_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_5")
+            ),
+            draft_model_config=SimpleNamespace(
+                model="draft",
+                hf_config=SimpleNamespace(
+                    architectures=["DFlashDraftModel"],
+                    dflash_config={
+                        "block_size": 16,
+                        "target_layer_ids": [1, 2],
+                        "mask_token_id": 0,
+                    },
+                ),
+            ),
+        ),
+    )
     with pytest.raises(ValueError, match="single integer prefill_seq_len"):
-        QaicMultiModal._load_multimodal(model)
+        _derive_dflash_config(config)
 
 
 @pytest.mark.parametrize("accepted", [0, 1, 7, 16])

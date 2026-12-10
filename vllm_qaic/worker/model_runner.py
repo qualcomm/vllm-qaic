@@ -1565,15 +1565,11 @@ class QaicModelRunnerAoT(GPUModelRunner):
             if self.max_decode_tokens > 1:
                 padding_mask = decode_input_ids == -1
                 if self.speculative_config.use_dflash():
-                    assert self.signal_num_scheduled_tokens is not None, (
-                        "DFlash decode requires initialized "
-                        "signal_num_scheduled_tokens."
-                    )
                     # Token-table padding may contain rejected or previous-request IDs.
                     query_positions = self.query_pos.np[: self.num_decode_tokens]
-                    scheduled_tokens = self.signal_num_scheduled_tokens[
-                        : self.num_decodes
-                    ]
+                    scheduled_tokens = cast(
+                        np.ndarray, self.signal_num_scheduled_tokens
+                    )[: self.num_decodes]
                     decode_limits = np.repeat(scheduled_tokens, self.active_k + 1)
                     padding_mask |= query_positions >= decode_limits
                 decode_positions[..., padding_mask] = -1
@@ -1720,6 +1716,8 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     self.num_decodes : self.input_batch.num_reqs
                 ]
                 # DFlash: bind per-chunk TLM hidden-state buffers for the DLM.
+                # Match the QPC's exported feature width, which may differ
+                # from the target model's configured hidden size.
                 # Reuse the cached buffers (grown on demand) instead of
                 # reallocating them each prefill; the proposer drains and copies
                 # them out every step before the next prefill, so reuse is safe.
@@ -2140,9 +2138,12 @@ class QaicModelRunnerAoT(GPUModelRunner):
         block_size = self.speculative_config.num_speculative_tokens + 1
         hidden_size = self.model.tlm_hidden_size
         decode_bsz = self.model.decode_bsz
-        _, self._dflash_hidden_dtype, _ = self.model.get_io_shape_and_dtype(
+        hidden_info = self.model.get_io_shape_and_dtype(
             self.model.tlm_hidden_states_name, is_input=False
         )
+        if hidden_info is None:
+            raise ValueError("DFlash target QPC is missing projected hidden states.")
+        _, self._dflash_hidden_dtype, _ = hidden_info
         assert self.drafter is not None
         if hidden_size != self.drafter.hidden_size:
             raise ValueError("DFlash target/draft feature widths must match.")

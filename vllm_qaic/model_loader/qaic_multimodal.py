@@ -97,8 +97,6 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         )
 
     def _load_multimodal(self) -> None:
-        if self.is_dflash_vlm and isinstance(self.prefill_seq_len, list | tuple):
-            raise ValueError("DFlash VLM requires a single integer prefill_seq_len.")
         mm_input_names = [
             "pixel_values",
             "input_features",
@@ -136,6 +134,7 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             self.decode_batch_inputs.update(self.default_mm_kwargs)
 
         if self.is_dflash_vlm:
+            self._validate_dflash_vlm_qpc()
             self._load_multimodal_dflash_vlm()
 
         if self.dflash_hybrid:
@@ -152,8 +151,8 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
                     )
             self.decode_batch_inputs.update(self.default_mm_kwargs)
 
-    def _load_multimodal_dflash_vlm(self) -> None:
-        """Validate DFlash VLM QPC shapes and initialize decode token-type masks."""
+    def _validate_dflash_vlm_qpc(self) -> None:
+        """Reject stale QPCs before initializing DFlash VLM decode buffers."""
         # Reject stale QPCs: verification needs B tokens, or 2B for
         # Qwen3.5's accepted-prefix commit plus new verification block.
         block_size = self.max_decode_tokens
@@ -172,6 +171,17 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             len(shape) != 3 or shape[-1] != self.vocab_size for shape in logits_shapes
         ):
             raise ValueError("DFlash target QPC must return vocabulary logits.")
+        if self.dflash_hybrid and (
+            self.decode_bsz,
+            block_size,
+            self.vocab_size,
+        ) not in map(tuple, logits_shapes):
+            raise ValueError(
+                "Qwen3.5 DFlash QPC needs block-sized verification logits."
+            )
+
+    def _load_multimodal_dflash_vlm(self) -> None:
+        """Initialize DFlash VLM decode token-type masks."""
         for decode_k, inputs in self.decode_batch_inputs_by_k.items():
             if "mm_token_type_ids" in self.session.input_names:
                 inputs["mm_token_type_ids"] = np.zeros(
@@ -181,7 +191,9 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             text_config = self.config.text_config
             capacity = min(
                 self.ctx_len,
-                text_config.sliding_window + max(self.prefill_seq_len, block_size) - 1,
+                text_config.sliding_window
+                + max(self.prefill_seq_len, self.max_decode_tokens)
+                - 1,
             )
             for index, kind in enumerate(text_config.layer_types):
                 if kind != "sliding_attention":
@@ -207,11 +219,6 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
     def _load_multimodal_dflash_hybrid(self, block_size: int) -> None:
         """Initialize accepted-prefix commit and verification buffers for Qwen3.5."""
         decode_width = 2 * block_size
-        from QEfficient.generation.dflash_generation import (
-            get_qwen35_target_seq_len,
-        )
-
-        get_qwen35_target_seq_len(self.session, block_size)
         if "cache_commit" not in self.session.input_names:
             raise ValueError("Qwen3.5 DFlash target QPC must expose cache_commit.")
         if self.default_mm_kwargs is None:
@@ -224,12 +231,12 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         # after the prefix. Prefill commits all valid tokens.
         self.default_mm_kwargs["cache_commit"] = np.ones((1,), dtype=np.int64)
         for inputs in self.decode_batch_inputs_by_k.values():
-            inputs["cache_commit"] = np.zeros((1,), dtype=np.int64)
-            inputs["input_ids"] = np.zeros(
-                (self.decode_bsz, decode_width), dtype=np.int64
-            )
-            inputs["position_ids"] = np.full(
-                (4, self.decode_bsz, decode_width), -1, dtype=np.int64
+            inputs.update(
+                cache_commit=np.zeros((1,), dtype=np.int64),
+                input_ids=np.zeros((self.decode_bsz, decode_width), dtype=np.int64),
+                position_ids=np.full(
+                    (4, self.decode_bsz, decode_width), -1, dtype=np.int64
+                ),
             )
             if "mm_token_type_ids" in inputs:
                 inputs["mm_token_type_ids"] = np.zeros_like(inputs["input_ids"])

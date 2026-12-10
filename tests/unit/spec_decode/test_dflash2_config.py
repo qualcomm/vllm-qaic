@@ -61,8 +61,9 @@ def test_platform_does_not_reregister_dflash(monkeypatch):
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("capacity", [None, (1, 1), (1, 4), (4, 1)])
+@pytest.mark.parametrize("compiler_options", [None, False, True])
 def test_dflash2_argmax_compile_policy(
-    monkeypatch, dflash2, role, model_type, batch_size, capacity
+    monkeypatch, dflash2, role, model_type, batch_size, capacity, compiler_options
 ):
     from vllm_qaic.model_loader import qaic
 
@@ -112,6 +113,12 @@ def test_dflash2_argmax_compile_policy(
             },
         },
     )
+    if compiler_options is not None:
+        config.additional_config["override_qaic_config"].update(
+            node_precision_info=compiler_options,
+            use_onnx_subfunctions=compiler_options,
+            aic_enable_depth_first=compiler_options,
+        )
     original = deepcopy(config.additional_config)
     result = _get_qaic_compile_config(config, role)
     assert config.additional_config == original
@@ -120,6 +127,14 @@ def test_dflash2_argmax_compile_policy(
     assert result.cfg["prefill_only"] is True
     assert result.cfg["prefill_seq_len"] == (8 if role == "draft" else 128)
     assert not result.qaic_config.get("dflash_context_kv", False)
+    assert result.cfg["aic_enable_depth_first"] is (
+        True if compiler_options is None else compiler_options
+    )
+    for option in ("node_precision_info", "use_onnx_subfunctions"):
+        if compiler_options is None:
+            assert option not in result.cfg
+        else:
+            assert result.cfg[option] is compiler_options
     if role == "target":
         assert result.qaic_config.get("dflash2_checkpoint") == (
             "draft" if dflash2 else None
@@ -127,11 +142,8 @@ def test_dflash2_argmax_compile_policy(
         assert result.num_logits_to_keep == 8
     elif dflash2:
         assert result.qaic_config["dflash_emit_selector_hidden"] is False
-        assert result.cfg["node_precision_info"] is True
-        assert result.cfg["use_onnx_subfunctions"] is False
     else:
         assert "dflash_emit_selector_hidden" not in result.qaic_config
-        assert "node_precision_info" not in result.cfg
 
 
 def test_dflash2_disaggregation_is_not_enabled():
