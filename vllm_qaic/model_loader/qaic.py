@@ -2679,7 +2679,7 @@ def _get_qaic_compile_config(
         ) // vllm_config.scheduler_config.max_num_seqs
         qaic_config["blocking_mode"] = "kv_paged"
     else:
-        qaic_config["blocking_mode"] = ""
+        qaic_config.setdefault("blocking_mode", "")
     qpc_path = cfg.pop("qpc_path")
     if qpc_path and kv_offload and len(qpc_path.split(":")) > 1:
         assert qpc_idx is not None
