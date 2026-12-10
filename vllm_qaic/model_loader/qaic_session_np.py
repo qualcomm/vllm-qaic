@@ -5,6 +5,7 @@
 
 import json
 import os
+import re
 import sys
 from queue import Queue
 from typing import Any
@@ -340,7 +341,9 @@ class QAICInferenceSession:
 
     def _is_kv_cache_name(self, name: str) -> bool:
         if self.use_legacy_slicing_spec:
-            return name.startswith(("past_key", "past_value", "index_key"))
+            return name.startswith(
+                ("past_key", "past_value", "index_key", "conv_state", "recurrent_state")
+            )
         return VLLM_KV_CACHE_PREFIX in name
 
     def get_json_for_full_kv_cache_slicing(self):
@@ -351,15 +354,8 @@ class QAICInferenceSession:
             {"start": "ctx_start"},
             {"start": 0},
         ]
-        # Qwen3.5/Qwen3.6 recurrent (linear-attention) states are rank 4,
-        # but their last two dimensions are state dimensions rather than
-        # (context, head_size).  Do not apply ctx_start slicing to them.
-        _full_state_dim_spec = [
-            {"start": "batch_index"},
-            {"start": 0},
-            {"start": 0},
-            {"start": 0},
-        ]
+        # Linear-attention state axes are not token/context axes. Convolution
+        # buffers may be rank 3; recurrent buffers are rank 4.
         for binding in self.bindings:
             name = binding.name
             if self._is_kv_cache_name(name) and name.endswith("_RetainedState"):
@@ -369,11 +365,13 @@ class QAICInferenceSession:
                 if kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
                     dimspec = _full_attn_dim_spec
                 else:
-                    dimspec = _full_state_dim_spec
+                    dimspec = [{"start": "batch_index"}] + [
+                        {"start": 0} for _ in binding.dims[1:]
+                    ]
 
                 buffer_specs.append(
                     {
-                        "Name": f"{base_name}.*",
+                        "Name": f"^{re.escape(base_name)}(_RetainedState)?$",
                         "ElemSize": size.itemsize,
                         "DimSpecs": dimspec,
                     }
@@ -720,6 +718,7 @@ class QAICInferenceSession:
         inputs: dict[str, Any],
         slicing_parameters: list[tuple[str, int]] | None = None,
         is_prefill=True,
+        kv_handoff: tuple[list[np.ndarray], int] | None = None,
     ) -> int:
         # Will block here if no more exec objects are ready
         logger.debug(
@@ -733,6 +732,14 @@ class QAICInferenceSession:
             assert self.decode_execObj_idx is not None
             exec_obj_idx = self.decode_execObj_idx
 
+        if kv_handoff is not None:
+            buffers, slot = kv_handoff
+            self.set_data_for_kv_handoff(
+                buffers,
+                [("batch_index", slot), ("ctx_start", 0)],
+                self.decode_buff_map,
+                exec_obj_idx,
+            )
         self._make_inputs_contiguous(inputs)
         # setdata with slices for each instance of the sliceddata
         slices_as_tuple_list = self.get_tuple_list_from_dict(inputs)

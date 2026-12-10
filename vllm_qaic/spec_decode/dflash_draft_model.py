@@ -9,10 +9,12 @@
 from typing import TYPE_CHECKING
 
 import numpy as np
+from QEfficient.generation.text_generation_inference import get_compilation_dims
 
 from vllm.config import VllmConfig
 from vllm_qaic.logger import init_logger
 from vllm_qaic.model_loader.qaic import load_qaic_model
+from vllm_qaic.model_loader.qaic_session_np import VLLM_KV_CACHE_PREFIX
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_input_batch import InputBatch
@@ -63,6 +65,16 @@ class QaicDFlashProposer:
         spec_config = draft_vllm_config.speculative_config
         # Public num_speculative_tokens is block_size - 1 (bonus token in slot 0).
         self.block_size: int = spec_config.num_speculative_tokens + 1
+        self.target_seq_len: int = self.block_size
+        self.context_kv = False
+        self._context_sliding_layers = {
+            index
+            for index, layer_type in enumerate(
+                getattr(draft_vllm_config.model_config.hf_config, "layer_types", None)
+                or []
+            )
+            if layer_type == "sliding_attention"
+        }
         self.decode_bsz: int = draft_vllm_config.scheduler_config.max_num_seqs
 
         # Runner sets tlm_prefill_seq_len from the loaded TLM before load_model().
@@ -103,7 +115,53 @@ class QaicDFlashProposer:
         self._prefill_pending: list[dict] = []
 
     def load_model(self) -> None:
-        self.num_sub_blocks = self.tlm_prefill_seq_len // self.block_size
+        override = (self._draft_vllm_config.additional_config or {}).get(
+            "override_qaic_config"
+        ) or {}
+        if self.context_kv:
+            qaic_config = dict(override.get("qaic_config") or {})
+            width = qaic_config.get("dflash_target_seq_len", self.block_size)
+            if width != self.block_size:
+                raise ValueError(
+                    "Context-KV mode requires block-sized DLM target inputs."
+                )
+            qaic_config["dflash_target_seq_len"] = self.block_size
+            override = {
+                **override,
+                "kv_cache_prefix": VLLM_KV_CACHE_PREFIX,
+                "split_model_io": True,
+                "qaic_config": qaic_config,
+            }
+        requested_target_seq_len = (override.get("qaic_config") or {}).get(
+            "dflash_target_seq_len"
+        )
+        target_seq_len = (
+            self.tlm_prefill_seq_len
+            if requested_target_seq_len is None
+            else requested_target_seq_len
+        )
+        if (
+            type(target_seq_len) is not int
+            or target_seq_len < self.block_size
+            or target_seq_len % self.block_size
+            or self.tlm_prefill_seq_len <= 0
+            or self.tlm_prefill_seq_len % target_seq_len
+        ):
+            raise ValueError(
+                "DFlash DLM target length must be a multiple of block_size "
+                "and divide the TLM prefill length."
+            )
+        # Use the TLM width, not the draft's block-sized noise specialization.
+        # Keep an omitted override compatible with legacy block-width QPCs.
+        qaic_config = dict(override.get("qaic_config") or {})
+        if target_seq_len != self.block_size:
+            qaic_config["dflash_target_seq_len"] = target_seq_len
+        else:
+            qaic_config.pop("dflash_target_seq_len", None)
+        self._draft_vllm_config.additional_config = {
+            **(self._draft_vllm_config.additional_config or {}),
+            "override_qaic_config": {**override, "qaic_config": qaic_config},
+        }
         logger.info(
             "Loading DFlash DLM %s (block_size=%d, decode_bsz=%d, "
             "tlm_prefill_seq_len=%d, mask_token_id=%d) ...",
@@ -114,6 +172,66 @@ class QaicDFlashProposer:
             self.mask_token_id,
         )
         self.model = load_qaic_model(self._draft_vllm_config, "draft")
+        if self.context_kv and not self.model.kv_cache_info:
+            raise ValueError(
+                "Context-KV mode requires a draft QPC with cache-transfer bindings."
+            )
+        cache_shapes = [info[0] for info in self.model.kv_cache_info]
+        if any(len(s) != 4 or s[2] <= 0 for s in cache_shapes):
+            raise ValueError(
+                "DFlash DLM QPC requires rank-4 KV caches with positive capacity."
+            )
+        # Standalone QPCs can keep KV internal, with no transfer bindings.
+        capacity = (
+            min(s[2] for s in cache_shapes)
+            if cache_shapes
+            else get_compilation_dims(self.model.qpc_path)[1]
+        )
+        if capacity <= 0:
+            raise ValueError("DFlash DLM QPC requires positive KV capacity.")
+        self.max_model_len = min(self.max_model_len, capacity)
+        target_info = self.model.get_io_shape_and_dtype("target_hidden")
+        position_info = self.model.get_io_shape_and_dtype("position_ids_target")
+        if target_info is None or position_info is None:
+            raise ValueError("DFlash DLM QPC is missing target inputs.")
+        target_shape = target_info[0]
+        if (
+            len(target_shape) != 3
+            or target_shape[0] != self.decode_bsz
+            or target_shape[2] != self.hidden_size
+            or position_info[0] != target_shape[:2]
+        ):
+            raise ValueError("DFlash DLM QPC target shapes do not match the model.")
+        self.target_seq_len = target_shape[1]
+        if (
+            requested_target_seq_len is not None
+            and requested_target_seq_len != self.target_seq_len
+        ):
+            raise ValueError(
+                f"DFlash DLM QPC target length is {self.target_seq_len}, but "
+                f"{requested_target_seq_len} was requested. Supply a matching QPC "
+                "or omit the DLM QPC path to compile one."
+            )
+        if (
+            self.target_seq_len < self.block_size
+            or self.target_seq_len % self.block_size
+            or self.tlm_prefill_seq_len % self.target_seq_len
+        ):
+            raise ValueError(
+                "DFlash DLM target length must be a multiple of block_size "
+                "and divide the TLM prefill length."
+            )
+        self.num_sub_blocks = self.tlm_prefill_seq_len // self.target_seq_len
+        self._dlm_position_ids_target = np.full(
+            (self.decode_bsz, self.target_seq_len), -1, dtype=np.int64
+        )
+        self._dlm_target_hidden = np.zeros(target_shape, dtype=np.float32)
+        logger.info(
+            "DFlash DLM target length=%d, noise length=%d, prefill calls/chunk=%d",
+            self.target_seq_len,
+            self.block_size,
+            self.num_sub_blocks,
+        )
         # DLM logits output shape: (decode_bsz, block_size, vocab).
         self._dlm_logits_buf = np.zeros(
             (self.decode_bsz, self.block_size, self.vocab_size),
@@ -138,6 +256,8 @@ class QaicDFlashProposer:
         self._dlm_input_ids[:] = self._mask_row
         self._dlm_position_ids[:] = -1
         self._dlm_position_ids_target[:] = -1
+        if self.target_seq_len != self.block_size:
+            self._dlm_target_hidden.fill(0)
         self._dlm_batch_index[:] = -1
 
     def build_prefill_pending(
@@ -188,6 +308,106 @@ class QaicDFlashProposer:
 
         self._prefill_pending = pending
 
+    def prefill_from_context_kv(
+        self,
+        req_id: str,
+        slot: int,
+        caches: list[np.ndarray],
+        length: int,
+        logits: np.ndarray,
+        target_hidden: np.ndarray | None = None,
+    ) -> None:
+        """Import prompt KV and seed one block without replaying the DLM prompt."""
+        if length <= 0 or not caches or len(caches) != len(self.model.kv_cache_info):
+            raise ValueError("DFlash handoff lacks draft context caches.")
+        imported = []
+        for index, (buffer, (shape, dtype, _, _)) in enumerate(
+            zip(caches, self.model.kv_cache_info, strict=True)
+        ):
+            if (
+                buffer.dtype != dtype
+                or buffer.ndim != 4
+                or buffer.shape[0] != 1
+                or buffer.shape[2:] != (length, shape[3])
+                or buffer.shape[1] <= 0
+                or shape[1] % buffer.shape[1]
+            ):
+                raise ValueError(
+                    "DFlash draft cache layout does not match the handoff."
+                )
+            if length > shape[2]:
+                if index // 2 not in self._context_sliding_layers:
+                    raise ValueError("DFlash prompt exceeds a full-attention cache.")
+                # The producer exports absolute positions. Sliding draft layers
+                # store the latest window at position % physical capacity.
+                capacity = shape[2]
+                ring = np.empty((1, buffer.shape[1], capacity, shape[3]), dtype=dtype)
+                offset = length % capacity
+                tail = buffer[:, :, -capacity:]
+                ring[:, :, offset:] = tail[:, :, : capacity - offset]
+                ring[:, :, :offset] = tail[:, :, capacity - offset :]
+                buffer = ring
+            if buffer.shape[1] != shape[1]:
+                buffer = np.repeat(buffer, shape[1] // buffer.shape[1], axis=1)
+            imported.append(buffer)
+        state = self._state_for(req_id)
+        state.position_counter = length - 1
+        if length + self.block_size > self.max_model_len:
+            state.dlm_candidates = None
+            state.candidates_from_prefill = False
+            return
+        self._reset_dlm_inputs()
+        self._dlm_target_hidden.fill(0)
+        if target_hidden is not None:
+            # Hybrid targets defer exactly one prompt token to the consumer.
+            self._dlm_target_hidden[0, 0] = target_hidden[0, 0]
+            self._dlm_position_ids_target[0, 0] = length - 1
+        self._dlm_input_ids[0, 0] = int(np.argmax(logits[0]))
+        self._dlm_position_ids[0] = np.arange(length, length + self.block_size)
+        self._dlm_batch_index[0, 0] = slot
+        inputs = {
+            "input_ids": self._dlm_input_ids,
+            "position_ids": self._dlm_position_ids,
+            "position_ids_target": self._dlm_position_ids_target,
+            "target_hidden": self._dlm_target_hidden,
+            "batch_index": self._dlm_batch_index,
+            "logits": self._dlm_logits_buf,
+        }
+        index = self.model.session.np_run(
+            inputs, is_prefill=True, kv_handoff=(imported, slot)
+        )
+        self.model.session.complete_inf(index, is_prefill=True)
+        state.dlm_candidates = self._dlm_logits_buf[0].argmax(axis=-1).astype(np.int64)
+        state.candidates_from_prefill = True
+
+    def queue_prefill(
+        self,
+        req_id: str,
+        slot: int,
+        target_hidden: np.ndarray,
+        length: int,
+        logits: np.ndarray,
+    ) -> None:
+        """Own a completed prompt's features before its handoff buffer is released."""
+        if target_hidden.shape != (length, self.hidden_size):
+            raise ValueError("DFlash features do not match the prompt.")
+        width = self.tlm_prefill_seq_len
+        hidden = np.zeros(
+            (-(-length // width), 1, width, self.hidden_size), dtype=target_hidden.dtype
+        )
+        hidden.reshape(-1, self.hidden_size)[:length] = target_hidden
+        self._prefill_pending.append(
+            {
+                "target_hidden": list(hidden),
+                "prefill_positions": np.arange(length, dtype=np.int64),
+                "prefill_cum_sum": np.array([length], dtype=np.int64),
+                "batch_indices": np.array([slot], dtype=np.int64),
+                "prefill_is_partial": np.array([False]),
+                "last_chunk_logits": logits,
+                "req_id": req_id,
+            }
+        )
+
     def update_prefill_kv(self) -> None:
         """Drain pending DLM prefill work items; no-op when nothing pending."""
         for ctx in self._prefill_pending:
@@ -223,6 +443,14 @@ class QaicDFlashProposer:
         st = self._state_for(req_id)
         is_final_chunk = not bool(prefill_is_partial[0])
         block_size = self.block_size
+        last_pos = int(prefill_positions[n_tokens - 1])
+        # Once the next noise block cannot fit, this request stays TLM-only.
+        if last_pos + block_size >= self.max_model_len:
+            st.position_counter = last_pos
+            st.dlm_candidates = None
+            st.candidates_from_prefill = False
+            return
+        target_seq_len = self.target_seq_len
         active_slot = 0
         active_kv_slot = int(batch_indices[0])
 
@@ -236,11 +464,11 @@ class QaicDFlashProposer:
 
         def _hidden_subblock(sub_start: int) -> np.ndarray:
             # A block never straddles a chunk boundary (tlm_prefill_seq_len is a
-            # multiple of block_size), so a sub-block lives in exactly one chunk.
+            # multiple of target_seq_len), so a sub-block lives in one chunk.
             chunk_of = sub_start // pfl
             within = sub_start - chunk_of * pfl
             return np.ascontiguousarray(
-                target_hidden[chunk_of][0, within : within + block_size, :]
+                target_hidden[chunk_of][0, within : within + target_seq_len, :]
             )
 
         def _run_dlm_one_subblock(
@@ -271,14 +499,15 @@ class QaicDFlashProposer:
             return self._dlm_logits_buf[active_slot]
 
         if not is_final_chunk:
-            n_sub = -(-n_tokens // block_size)  # ceil
+            n_sub = -(-n_tokens // target_seq_len)  # ceil
             for sub_i in range(n_sub):
-                sub_start = sub_i * block_size
-                sub_end = sub_start + block_size
+                sub_start = sub_i * target_seq_len
+                sub_end = sub_start + target_seq_len
+                noise_start = int(prefill_positions[min(sub_end, n_tokens) - 1]) + 1
                 _run_dlm_one_subblock(
                     _hidden_subblock(sub_start),
                     positions_padded[sub_start:sub_end],
-                    positions_padded[sub_start:sub_end] + block_size,
+                    np.arange(noise_start, noise_start + block_size, dtype=np.int64),
                     np.full((block_size,), self.mask_token_id, dtype=np.int64),
                 )
             st.position_counter = int(prefill_positions[n_tokens - 1])
@@ -286,25 +515,25 @@ class QaicDFlashProposer:
 
         # Final chunk: last_sub holds the last real token and receives the bonus.
         last_real_idx = n_tokens - 1
-        last_sub = last_real_idx // block_size
-        last_pos = int(prefill_positions[last_real_idx])
+        last_sub = last_real_idx // target_seq_len
         assert last_sub < n_chunks * self.num_sub_blocks, (
             f"DFlash bonus sub-block index {last_sub} out of range "
             f"(total sub-blocks={n_chunks * self.num_sub_blocks})."
         )
 
         for sub_i in range(last_sub):
-            sub_start = sub_i * block_size
-            sub_end = sub_start + block_size
+            sub_start = sub_i * target_seq_len
+            sub_end = sub_start + target_seq_len
+            noise_start = int(prefill_positions[sub_end - 1]) + 1
             _run_dlm_one_subblock(
                 _hidden_subblock(sub_start),
                 positions_padded[sub_start:sub_end],
-                positions_padded[sub_start:sub_end] + block_size,
+                np.arange(noise_start, noise_start + block_size, dtype=np.int64),
                 np.full((block_size,), self.mask_token_id, dtype=np.int64),
             )
 
-        sub_start = last_sub * block_size
-        sub_end = sub_start + block_size
+        sub_start = last_sub * target_seq_len
+        sub_end = sub_start + target_seq_len
         target_hidden_slice = _hidden_subblock(sub_start)
         position_ids_target_row = positions_padded[sub_start:sub_end]
         # DLM writes its KV at the block_size positions after the last real token.
@@ -339,6 +568,8 @@ class QaicDFlashProposer:
         commit: bool = True,
     ) -> list[list[int]]:
         """Batched DLM forward; commit=False still advances KV but discards drafts."""
+        # Like the ordinary draft proposer, initialize prompts before decode.
+        self.update_prefill_kv()
         num_reqs = input_batch.num_reqs
         req_ids = input_batch.req_ids[:num_reqs]
         in_decode_phase = (
@@ -389,15 +620,19 @@ class QaicDFlashProposer:
 
             accepted_length = n_advanced - 1
             prev_counter = st.position_counter
+            st.position_counter = prev_counter + n_advanced
+            # Also protect discarded forwards when the batch-wide gate is closed.
+            if st.position_counter + block_size >= self.max_model_len:
+                st.dlm_candidates = None
+                continue
             row_pids_target = np.arange(
                 prev_counter + 1,
                 prev_counter + 1 + block_size,
                 dtype=np.int64,
             )
             row_pids_target[accepted_length + 1 :] = -1
-            position_ids_target[i] = row_pids_target
+            position_ids_target[i, :block_size] = row_pids_target
 
-            st.position_counter = prev_counter + n_advanced
             position_ids[i] = np.arange(
                 st.position_counter + 1,
                 st.position_counter + 1 + block_size,
@@ -405,7 +640,7 @@ class QaicDFlashProposer:
             )
 
             input_ids[i, 0] = new_tlm_token
-            target_hidden_block[i] = target_hidden[i, :block_size, :]
+            target_hidden_block[i, :block_size] = target_hidden[i, :block_size, :]
             batch_index[i, 0] = int(batch_indices[i])
             active_slots.append(i)
 

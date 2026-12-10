@@ -226,3 +226,95 @@ No additional hardware is required — both models run on the same device.
 ## SpD with Disaggregated Serving
 
 SpD can be combined with disaggregated serving — proposals are generated and verified entirely on the decode node. See [Disaggregated Serving](disaggregated_serving.md#speculative-decoding-with-disaggregated-serving).
+
+### DFlash Text And Vision-Language Models
+
+Models with QEfficient DFlash target support and a matching draft model can use
+non-streaming prefill through `qaic_disagg` and `QaicConnector`. This includes
+dense text targets, Qwen3-VL, and Qwen3.5-family dense and MoE targets:
+
+```text
+Vision worker (image requests): image -> embeddings -> prefill worker
+Prefill worker: TLM prompt chunks + draft KV projections -> target state + draft KV
+Decode worker:                          receive/import -> first block -> draft/verify
+```
+
+The example defaults to merged prefill for Qwen3, Llama, and Qwen3.5 dense/MoE
+targets, with either DFlash or DFlash2. QEfficient builds draft prompt KV inside
+the TLM prefill graph, and the completed handoff carries it with target state.
+This removes the separate decode-side DLM prompt replay after pipelined TLM
+prefill. Handoff and first draft-block inference still contribute to TTFT;
+the full draft model remains on its own device group.
+
+Merged prefill requires QEfficient's context-KV support
+([efficient-transformers #1519](https://github.com/qualcomm/efficient-transformers/pull/1519)).
+Use `--no-dflash-context-kv` for ordinary DFlash: the producer transfers projected
+prompt features and decode prefills the DLM after target handoff. Other target
+architectures, including Qwen3-VL, keep this ordinary path by default.
+
+From the repository root, with a compatible `qaic_disagg` installation:
+
+```bash
+python examples/qaic_spd_dflash_disagg.py \
+  --model Qwen/Qwen3-8B --draft-model z-lab/Qwen3-8B-DFlash-b16 \
+  --prefill-devices 0,1,2,3 --decode-devices 4,5,6,7 --dlm-devices 8,9,10,11 \
+  --prefill-pipeline-parallel-size 2 \
+  --prefill-max-num-seqs 2 --decode-max-num-seqs 4 \
+  --ctx-len 4096 --prefill-seq-len 128 --cores 8 \
+  --port 9220 --prefill-port 9221 --decode-port 9222 --kv-handOff-port 9224
+```
+
+For Llama, use `--model meta-llama/Llama-3.1-8B-Instruct` and
+`--draft-model z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat` together.
+Client requests use the normal OpenAI-compatible completions or chat endpoint.
+
+For image requests, add a separate vision worker and use the chat endpoint:
+The launcher must omit speculative configuration from the vision-only worker
+while preserving it on both language workers.
+
+```bash
+python examples/qaic_spd_dflash_disagg.py \
+  --model Qwen/Qwen3.5-4B --draft-model z-lab/Qwen3.5-4B-DFlash \
+  --prefill-devices 0,1,2,3 --decode-devices 4,5,6,7 --dlm-devices 8,9,10,11 \
+  --vision-devices 12,13,14,15 --image-size 448 \
+  --prefill-pipeline-parallel-size 1 \
+  --prefill-max-num-seqs 1 --decode-max-num-seqs 1 \
+  --ctx-len 4096 --prefill-seq-len 128 \
+  --tlm-cores 8 --dlm-cores 4 --vision-cores 4 \
+  --port 9220 --prefill-port 9221 --decode-port 9222 --vision-port 9223 \
+  --kv-handOff-port 9224 --ec-handOff-port 9225
+```
+
+For Qwen3.5 MoE, select a matching target/draft pair, for example
+`Qwen/Qwen3.6-35B-A3B` and `z-lab/Qwen3.6-35B-A3B-DFlash`. The same language
+workers accept text-only requests. Omit `--vision-devices` when serving only text.
+For DFlash2, use `Qwen/Qwen3.8-27B` and `z-lab/Qwen3.8-27B-DFlash2`.
+It shares both handoff modes and uses argmax drafting. Merged handoff imports
+absolute prompt KV into sliding-window draft caches where required.
+Qwen3.5-family examples enable thinking for DFlash and disable it for DFlash2;
+`--enable-thinking` and `--disable-thinking` override the default.
+At batch size one they disable graph-level continuous batching; higher batches
+retain continuous batching. Hybrid targets transfer conv/recurrent state along
+with attention KV; verification keeps the accepted-prefix replay protocol.
+
+The example enables MXFP6 matmul and MXINT8 KV, with depth-first scheduling off.
+Use `--no-mxfp6-matmul --no-mxint8-kv-cache` for an unquantized configuration.
+Merged mode disables producer inter-device MXINT8 compression by default;
+`--prefill-mxint8-mdp-io` overrides this. This setting does not change retained
+KV precision. Use `--no-prefill-mxint8-mdp-io` in ordinary mode to match producer
+precision when comparing the two modes.
+QEfficient reuses matching cached compilations; optional `--prefill-qpc`,
+`--decode-qpc`, `--dlm-qpc`, and `--vision-qpc` must match the selected model, batch, context,
+precision, device topology, and handoff mode. Merged mode needs a producer QPC
+with appended draft KV and a block-width draft QPC with cache-import bindings.
+Matching target-decode and vision QPCs can be reused. In ordinary mode both
+target QPCs export DFlash hidden states; a merged producer exports draft KV
+instead of prompt hidden states.
+For older QPCs whose exposed cache bindings use `past_key`, `past_value`,
+`conv_state`, and `recurrent_state` names, set
+`VLLM_QAIC_USE_LEGACY_SLICING_SPEC=1` on both workers.
+
+This path requires synchronous scheduling and disabled prefix caching on both
+workers. Both modes use completed-prompt handoff, not streaming DLM prefill.
+Hybrid architectures other than Qwen3.5, other connectors, and CCL are
+not supported by this path.
