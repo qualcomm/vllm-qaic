@@ -61,6 +61,7 @@ def make_model(monkeypatch):
 
     def create(role="kv_producer", ccl=True, async_scheduling=True):
         model = SimpleNamespace(
+            config=SimpleNamespace(),
             full_batch_size=4,
             include_sampler=False,
             use_async_scheduling=async_scheduling,
@@ -69,6 +70,7 @@ def make_model(monkeypatch):
             prefill_seq_len=256,
             vocab_size=8,
             is_multimodal_model=False,
+            is_dflash_target=False,
             get_io_shape_and_dtype=lambda *args, **kwargs: None,
             get_comp_ctx_lengths=lambda: (
                 (CCL_BUCKETS, CCL_BUCKETS) if ccl else (None, None)

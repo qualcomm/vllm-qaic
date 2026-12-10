@@ -124,6 +124,19 @@ docker run --rm -it --network host \
 
 ## DFlash Speculative Decoding
 
+!!! note "Non-disaggregated serving"
+    DFlash and DFlash2 currently require `kv_transfer_config=None` for both
+    text-only and VLM targets. Disaggregated DFlash support is handled separately
+    from this implementation; the restriction is not limited to VLMs.
+
+!!! note "VLM draft-model support"
+    In AOT mode, DFlash supports Qwen3.5 dense, Qwen3.5-MoE, Qwen3-VL, and Gemma4
+    VLM targets with a compatible DFlash draft checkpoint. Set
+    `speculative_config.method="dflash"` and `async_scheduling=False` on the
+    language decoder; the vision encoder runs separately without speculative
+    decoding. Other methods, including `draft_model`, are not supported with
+    VLMs. See [Multimodal Inference](multimodal.md) for the vision/language setup.
+
 DFlash uses a block-diffusion draft LM (DLM) that proposes an entire block of candidate tokens per step in a single batched forward pass, conditioned on the target model's (TLM) hidden states. The DLM's `block_size` sets `num_speculative_tokens` (`= block_size - 1`):
 
 ```python
@@ -195,6 +208,23 @@ docker run --rm -it --network host \
     an exact multiple of the DLM's `block_size`, since prefill chunks are fanned
     out into `block_size`-sized sub-blocks for the DLM.
 
+### Explicit Compilation Settings
+
+DFlash and DFlash2 preserve the shared depth-first compilation default. Set
+`aic_enable_depth_first` explicitly in the target and draft overrides when
+disabling it; the loader does not silently change it for VLMs.
+
+Compiler precision and ONNX-subfunction settings are also explicit. For a
+DFlash2 draft, use `node_precision_info=True` and
+`use_onnx_subfunctions=False` in `draft_override_qaic_config`. For a Gemma4
+target, use `node_precision_info=True` and `use_onnx_subfunctions=True` in
+`override_qaic_config`; FP32 precision overrides prevent FP16 overflow.
+The VLM example supplies these settings directly.
+
+Checkpoint identifiers, target feature-layer IDs, and DFlash2 block-size
+metadata remain automatically wired into QEfficient transforms. These are
+required model inputs, not compiler-performance overrides.
+
 ## Core Allocation
 
 On a Cloud AI 100 Ultra card (4 QIDs, 16 cores per QID), cores are split between the target model (TLM) and draft model (DLM) on each QID:
@@ -225,4 +255,4 @@ No additional hardware is required — both models run on the same device.
 
 ## SpD with Disaggregated Serving
 
-SpD can be combined with disaggregated serving — proposals are generated and verified entirely on the decode node. See [Disaggregated Serving](disaggregated_serving.md#speculative-decoding-with-disaggregated-serving).
+The `ngram`, `suffix`, and `draft_model` methods can be combined with disaggregated serving; `dflash` is not supported by this implementation. Proposals are generated and verified entirely on the decode node. See [Disaggregated Serving](disaggregated_serving.md#speculative-decoding-with-disaggregated-serving).
