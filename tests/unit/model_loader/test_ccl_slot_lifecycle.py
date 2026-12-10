@@ -61,6 +61,8 @@ def make_model(monkeypatch):
 
     def create(role="kv_producer", ccl=True, async_scheduling=True):
         model = SimpleNamespace(
+            config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]),
+            dflash_disagg=False,
             full_batch_size=4,
             include_sampler=False,
             use_async_scheduling=async_scheduling,
