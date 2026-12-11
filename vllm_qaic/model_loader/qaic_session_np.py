@@ -11,9 +11,14 @@ from typing import Any
 
 import numpy as np
 import torch
+import regex as re
 
 from vllm_qaic.logger import init_logger
-from vllm_qaic.utils.qaic_utils import KVCacheKind
+from vllm_qaic.utils.qaic_utils import (
+    KVCacheInfo,
+    KVCacheModelFamily,
+    KVGranularity,
+)
 
 try:
     import qaicrt
@@ -39,8 +44,6 @@ logger = init_logger(__name__)
 # must never be numerically interpreted as FP16.
 BFLOAT16_STORAGE_DTYPE = np.dtype(np.float16)
 BFLOAT16_TYPE = getattr(aicapi, "BFLOAT16_TYPE", None)
-
-_MINIMAX_M3_DENSE_LAYER_COUNT = 3
 
 
 def float_to_bfloat16_storage(values: Any) -> np.ndarray:
@@ -116,11 +119,20 @@ class QAICInferenceSession:
         stages: int | None = 1,
         cluster_id: str | None = None,
         use_async_scheduling: bool = False,
+        model_type: str | None = None,
         model_arch_hf: list[str] | None = None,
+        model_layer_types: list[str] | None = None,
+        native_kv_heads: int = 1,
+        index_block_size: int | None = None,
+        sliding_window: int | None = None,
+        csa_indexer_cp: int = 16,
+        hca_compressed_kv_cp: int = 16,
     ):
         self.stages: int = stages if stages is not None else 1
         self.cluster_id = cluster_id
         self.full_batch_size = full_batch_size
+        # Keep borrowed host arrays alive even if the connector clears its slot.
+        self._kv_handoff_buffers: dict[int, list[np.ndarray]] = {}
 
         self.decode_execObj_idx: int | None
         if cluster_id == "decode":
@@ -195,7 +207,6 @@ class QAICInferenceSession:
         self.binding_index_map = {
             binding.name: binding.index for binding in self.bindings
         }
-
         # Create and load Program
         prog_properties = qaicrt.QAicProgramProperties()
         # MoE models needs high timeout due to expert parallelism
@@ -237,9 +248,16 @@ class QAICInferenceSession:
             os.getenv(VLLM_QAIC_USE_LEGACY_SLICING_SPEC_ENV, "0") == "1"
         )
         self.cluster_id = cluster_id
-
-        self._is_minimax_m3 = any(
-            "minimaxm3" in arch.lower() for arch in (model_arch_hf or [])
+        self.model_type = model_type
+        self.model_arch_hf = tuple(model_arch_hf or ())
+        self.model_layer_types = tuple(model_layer_types or ())
+        self.native_kv_heads = native_kv_heads
+        self.index_block_size = index_block_size
+        self.sliding_window = sliding_window
+        self.csa_indexer_cp = csa_indexer_cp
+        self.hca_compressed_kv_cp = hca_compressed_kv_cp
+        self.model_family = KVCacheInfo.model_family(
+            self.model_type, self.model_arch_hf
         )
 
         self.decode_buff_map = []
@@ -269,27 +287,17 @@ class QAICInferenceSession:
         self.prefill_buff_map.sort(key=_kv_sort_key)
 
         self.kv_cache_info = []
-        for name, _ in self.decode_buff_map:
-            if self._is_kv_cache_name(name):
-                _binding = self.bindings[self.binding_index_map[name]]
-                kv_shape = tuple(_binding.dims)
-                kv_type = aic_to_np_dtype_mapping[_binding.type]
-                kv_size = _binding.size
-                kv_kind = self._classify_kv_binding(name)
-                self.kv_cache_info.append((kv_shape, kv_type, kv_size, kv_kind))
-        # Prefill-only sessions have no plain-named KV input bindings, so
-        # decode_buff_map stays empty even though real hybrid KV output
-        # buffers exist in prefill_buff_map; fall back to those so
-        # is_hybrid_kv/kv_slicing_spec_handle still get set.
-        if not self.decode_buff_map:
-            for name, binding_index in self.prefill_buff_map:
-                _binding = self.bindings[binding_index]
-                kv_shape = tuple(_binding.dims)
-                kv_type = aic_to_np_dtype_mapping[_binding.type]
-                kv_size = _binding.size
-                kv_kind = self._classify_kv_binding(name)
-                self.kv_cache_info.append((kv_shape, kv_type, kv_size, kv_kind))
-
+        cache_bindings = self.decode_buff_map or self.prefill_buff_map
+        for name, binding_index in cache_bindings:
+            binding = self.bindings[binding_index]
+            self.kv_cache_info.append(
+                (
+                    tuple(binding.dims),
+                    aic_to_np_dtype_mapping[binding.type],
+                    binding.size,
+                    self._kv_binding_info(name),
+                )
+            )
         # Hybrid KV detected if more than one KV shape found
         _num_kv_cache_info = len(set(self.kv_cache_info))
         self.is_hybrid_kv = _num_kv_cache_info > 1
@@ -298,7 +306,10 @@ class QAICInferenceSession:
         if _num_kv_cache_info:
             buffer_spec_json = (
                 self.get_json_for_kv_cache_slicing()
-                if not self.is_hybrid_kv
+                if not (
+                    self.is_hybrid_kv
+                    or self.model_family == KVCacheModelFamily.MINIMAX_M3
+                )
                 else self.get_json_for_full_kv_cache_slicing()
             )
             self.kv_slicing_spec_handle = self.get_slicing_spec_handle(
@@ -318,62 +329,47 @@ class QAICInferenceSession:
             if name.startswith("log"):
                 self.prefill_buff_map.append((name, self.binding_index_map[name]))
 
-    def _classify_kv_binding(
-        self,
-        name: str,
-    ) -> KVCacheKind:
-        name = name.lower()
-        if "conv" in name:
-            return KVCacheKind.LA_CONV
-        elif "recurrent" in name:
-            return KVCacheKind.LA_RECURRENT
-        elif self._is_minimax_m3:
-            if "index_key" in name:
-                return KVCacheKind.INDEX
-            part = name.split(".")[1] if "." in name else "0"
-            layer_number = int(part.split("_")[0])
-            if layer_number >= _MINIMAX_M3_DENSE_LAYER_COUNT:
-                return KVCacheKind.MSA
-            return KVCacheKind.FA
-        else:
-            return KVCacheKind.FA
+    def _kv_binding_info(self, name: str) -> KVCacheInfo:
+        return KVCacheInfo.from_binding(
+            name,
+            self.model_type,
+            self.model_arch_hf,
+            self.model_layer_types,
+            self.native_kv_heads,
+            self.index_block_size,
+            self.sliding_window,
+            self.csa_indexer_cp,
+            self.hca_compressed_kv_cp,
+        )
 
     def _is_kv_cache_name(self, name: str) -> bool:
-        if self.use_legacy_slicing_spec:
-            return name.startswith(("past_key", "past_value", "index_key"))
-        return VLLM_KV_CACHE_PREFIX in name
+        return KVCacheInfo.is_kv_cache_binding(
+            name,
+            self.model_family,
+            use_legacy_slicing_spec=self.use_legacy_slicing_spec,
+            generic_prefix=VLLM_KV_CACHE_PREFIX,
+        )
 
     def get_json_for_full_kv_cache_slicing(self):
         buffer_specs = []
-        _full_attn_dim_spec = [
-            {"start": "batch_index"},
-            {"start": 0},
-            {"start": "ctx_start"},
-            {"start": 0},
-        ]
-        # Qwen3.5/Qwen3.6 recurrent (linear-attention) states are rank 4,
-        # but their last two dimensions are state dimensions rather than
-        # (context, head_size).  Do not apply ctx_start slicing to them.
-        _full_state_dim_spec = [
-            {"start": "batch_index"},
-            {"start": 0},
-            {"start": 0},
-            {"start": 0},
-        ]
         for binding in self.bindings:
             name = binding.name
             if self._is_kv_cache_name(name) and name.endswith("_RetainedState"):
                 size = aic_to_np_dtype_mapping[binding.type]
                 base_name = name.replace("_RetainedState", "")
-                kv_kind = self._classify_kv_binding(name)
-                if kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
-                    dimspec = _full_attn_dim_spec
-                else:
-                    dimspec = _full_state_dim_spec
+                info = self._kv_binding_info(base_name)
+                batch_axis = info.batch_axis(tuple(binding.dims))
+                dimspec = [
+                    {"start": "batch_index" if axis == batch_axis else 0}
+                    for axis in range(len(binding.dims))
+                ]
+                if info.granularity == KVGranularity.PARTIAL:
+                    ctx_axis = 1 if len(binding.dims) == 3 else 2
+                    dimspec[ctx_axis]["start"] = "ctx_start"
 
                 buffer_specs.append(
                     {
-                        "Name": f"{base_name}.*",
+                        "Name": f"{re.escape(base_name)}(_RetainedState)?",
                         "ElemSize": size.itemsize,
                         "DimSpecs": dimspec,
                     }
@@ -561,7 +557,8 @@ class QAICInferenceSession:
         buffer_idx_to_buffer = []
         for buffer_name, buffer in dict_in.items():
             if buffer_name not in self.binding_index_map:
-                logger.warning("Buffer: %s not found", buffer_name)
+                if buffer_name != "batch_index":
+                    logger.warning("Buffer: %s not found", buffer_name)
                 continue
             buffer_index: int = self.binding_index_map[buffer_name]
             if buffer is None:
@@ -628,7 +625,7 @@ class QAICInferenceSession:
         index=0,
         slicing_spec_handle=None,
     ):
-        return self._set_data_with_slices(
+        result = self._set_data_with_slices(
             kv_cache_buffers,
             slicing_parameters,
             slicing_spec_handle
@@ -637,6 +634,13 @@ class QAICInferenceSession:
             buff_map,
             index,
         )
+        if self.model_family in (
+            KVCacheModelFamily.MINIMAX_M3,
+            KVCacheModelFamily.DEEPSEEK_V4,
+            KVCacheModelFamily.GLM,
+        ):
+            self._kv_handoff_buffers.setdefault(index, []).extend(kv_cache_buffers)
+        return result
 
     def build_slicing_spec_handle_from_buffers(self, buffers: dict[str, np.ndarray]):
         """Build a BufferSpecs slicing-spec handle sized to each buffer's own
@@ -647,16 +651,18 @@ class QAICInferenceSession:
             binding = self.bindings[self.binding_index_map[name]]
             elem_type = aic_to_np_dtype_mapping[binding.type]
             shape = array.shape
-            dim_specs = [{"start": "batch_index", "size": shape[0]}]
-            for axis_size in shape[1:-1]:
-                dim_specs.append({"start": 0, "size": axis_size})
-            dim_specs.append({"start": 0, "size": shape[-1]})
-            kv_kind = self._classify_kv_binding(name)
-            if kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
-                dim_specs[2]["start"] = "ctx_start"
+            info = self._kv_binding_info(name)
+            batch_axis = info.batch_axis(tuple(binding.dims))
+            dim_specs = [
+                {"start": "batch_index" if axis == batch_axis else 0, "size": axis_size}
+                for axis, axis_size in enumerate(shape)
+            ]
+            if info.granularity == KVGranularity.PARTIAL:
+                ctx_axis = 2 if len(shape) >= 4 else 1
+                dim_specs[ctx_axis]["start"] = "ctx_start"
             buffer_specs.append(
                 {
-                    "Name": name,
+                    "Name": f"{re.escape(name)}(_RetainedState)?",
                     "ElemSize": elem_type.itemsize,
                     "DimSpecs": dim_specs,
                 }
@@ -772,11 +778,28 @@ class QAICInferenceSession:
                 "Found None KV buffer to load KV caches"
             )
             batch_index = int(inputs["batch_index"].item())
+            buff_map = self.prefill_buff_map[:-1]
+            slicing_spec_handle = None
+            if self.model_family in (
+                KVCacheModelFamily.DEEPSEEK_V4,
+                KVCacheModelFamily.GLM,
+            ):
+                # Bind actual output sizes as well as the input sizes on Decode.
+                slicing_spec_handle = self.build_slicing_spec_handle_from_buffers(
+                    dict(
+                        zip(
+                            (name for name, _ in buff_map),
+                            kv_cache_buffers,
+                            strict=True,
+                        )
+                    )
+                )
             self.set_data_for_kv_handoff(
                 kv_cache_buffers,
                 [("batch_index", batch_index % self.full_batch_size), ("ctx_start", 0)],
-                self.prefill_buff_map[:-1],
+                buff_map,
                 exec_obj_idx,
+                slicing_spec_handle=slicing_spec_handle,
             )
 
         self._make_inputs_contiguous(inputs)
@@ -830,6 +853,7 @@ class QAICInferenceSession:
                         continue
                     error_message += f"{binding.name}:\t{elemsize}\t{shape}\n"
             raise ValueError(error_message)
+        self._kv_handoff_buffers.pop(index, None)
         logger.debug("Releasing exec obj: %s", index)
         if is_prefill:
             self.prefill_available_exec_objs.put(index)

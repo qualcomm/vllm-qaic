@@ -49,7 +49,11 @@ from qaic_disagg.kv_handoff.protocol import (
     QaicKvHandOffPutReq,
     QaicKvHandOffReqType,
 )
-from vllm_qaic.utils.qaic_utils import KVCacheKind
+from vllm_qaic.utils.qaic_utils import (
+    KVCacheInfo,
+    KVCacheKind,
+    KVGranularity,
+)
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -166,16 +170,15 @@ class ShmBuffer:
             raise ValueError("shape must be a list")
 
         self.buff_sizes = []
-        # kv_cache_info contains (kv_shape, kv_type, kv_size, kv_kind).
+        # kv_cache_info contains (shape, dtype, bytes, layout metadata).
         for info in kv_cache_info:
             kv_shape, kv_type, _ = info[:3]
-            kv_kind = info[3] if len(info) > 3 else KVCacheKind.FA
-            _kv_shape = self._get_kv_shape(
-                use_full_kv_transfer,
-                kv_shape,
-                num_tokens,
-                kv_kind,
-                self.preserve_shape,
+            _kv_shape = (
+                tuple(kv_shape)
+                if self.preserve_shape
+                else self._get_kv_shape(
+                    use_full_kv_transfer, kv_shape, num_tokens, info[3]
+                )
             )
             _bytes_of_buffer = 1
             for dim in _kv_shape:
@@ -230,15 +233,14 @@ class ShmBuffer:
         # create list of numpy arrays
         for i, info in enumerate(self.kv_cache_info):
             kv_shape, kv_type, _ = info[:3]
-            kv_kind = info[3] if len(info) > 3 else KVCacheKind.FA
 
             with self.get_data(i) as buff:
-                _kv_shape = self._get_kv_shape(
-                    use_full_kv_transfer,
-                    kv_shape,
-                    num_tokens,
-                    kv_kind,
-                    self.preserve_shape,
+                _kv_shape = (
+                    tuple(kv_shape)
+                    if self.preserve_shape
+                    else self._get_kv_shape(
+                        use_full_kv_transfer, kv_shape, num_tokens, info[3]
+                    )
                 )
                 self.list_of_np_buff.append(
                     np.ndarray(_kv_shape, dtype=kv_type, buffer=buff)
@@ -249,23 +251,18 @@ class ShmBuffer:
         use_full_kv_transfer: bool,
         kv_shape: tuple,
         num_tokens: int,
-        kv_kind: KVCacheKind,
-        preserve_shape: bool = False,
+        kv_info: KVCacheInfo | KVCacheKind,
     ) -> tuple:
-        if preserve_shape:
-            # EC embeddings are fixed-size per image; dim0 is NOT a batch dim
-            # (e.g. (num_vision_tokens, hidden)). Preserve the shape verbatim.
-            return tuple(kv_shape)
-        # Recurrent and convolutional state tensors have rank 4, but their
-        # third dimension is not a context dimension. Slice only attention
-        # caches (FA/MSA/INDEX).
-        if (
-            not use_full_kv_transfer
-            and kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX)
-            and len(kv_shape) > 3
-        ):
-            seq_len = min(num_tokens, kv_shape[2])
-            return (1, kv_shape[1], seq_len) + kv_shape[3:]
+        kv_kind = kv_info.kv_kind if isinstance(kv_info, KVCacheInfo) else kv_info
+        granularity = kv_info.granularity
+        if not use_full_kv_transfer and granularity == KVGranularity.PARTIAL:
+            ratio = kv_kind.compression_ratio
+            if len(kv_shape) > 3:
+                seq_len = min(-(-num_tokens // ratio), kv_shape[2])
+                return (1, kv_shape[1], seq_len) + kv_shape[3:]
+            if len(kv_shape) == 3 and kv_kind in (KVCacheKind.CSA1, KVCacheKind.CSA2):
+                seq_len = min(-(-num_tokens // ratio), kv_shape[1])
+                return (1, seq_len) + kv_shape[2:]
         # Use batch size 1 and keep other dims intact.
         return (1,) + kv_shape[1:]
 
