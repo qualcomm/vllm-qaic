@@ -78,7 +78,13 @@ class KVCacheKind(Enum):
 
     @property
     def compression_ratio(self) -> int:
-        return 4 if self in (KVCacheKind.CSA1, KVCacheKind.CSA2) else 1
+        """Tokens per compressed slot; only PARTIAL kinds use it for slicing."""
+        if self in (KVCacheKind.CSA1, KVCacheKind.CSA2):
+            return 4
+        if self == KVCacheKind.HCA1:
+            # HCA1 compresses at 128 tokens, but remains a full-state handoff.
+            return 128
+        return 1
 
 
 @dataclass(frozen=True)
@@ -99,12 +105,13 @@ class KVCacheInfo:
     context_parallel_size: int = 16
 
     def batch_axis(self, shape: tuple) -> int:
-        """DeepSeek rank-4 states fold the request row into axis 1, not CP."""
-        return int(
-            len(shape) == 4
-            and self.model_family(self.model_type, self.model_architectures)
-            == KVCacheModelFamily.DEEPSEEK_V4
-        )
+        """Return axis 1 only for DeepSeek's folded/DP cache row layout."""
+        if (
+            self.model_family(self.model_type, self.model_architectures)
+            != KVCacheModelFamily.DEEPSEEK_V4
+        ):
+            return 0
+        return int(len(shape) == 4 and shape[0] == 1 and shape[1] != 1)
 
     @staticmethod
     def _normalized_model_names(
@@ -199,7 +206,11 @@ class KVCacheInfo:
             return KVCacheKind.LA_CONV
         if "recurrent" in name:
             return KVCacheKind.LA_RECURRENT
-        layer_text = name.split(".")[1] if "." in name else "0"
+        if "." not in name:
+            raise ValueError(
+                f"KV binding name is missing a layer index: {binding_name!r}"
+            )
+        layer_text = name.split(".", 1)[1]
         layer = int(layer_text.split("_")[0])
         layer_types = layer_types or ()
 
