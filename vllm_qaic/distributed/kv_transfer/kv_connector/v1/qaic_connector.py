@@ -251,9 +251,9 @@ class ShmBuffer:
         use_full_kv_transfer: bool,
         kv_shape: tuple,
         num_tokens: int,
-        kv_info: KVCacheInfo | KVCacheKind,
+        kv_info: KVCacheInfo,
     ) -> tuple:
-        kv_kind = kv_info.kv_kind if isinstance(kv_info, KVCacheInfo) else kv_info
+        kv_kind = kv_info.kv_kind
         granularity = kv_info.granularity
         if not use_full_kv_transfer and granularity == KVGranularity.PARTIAL:
             ratio = kv_kind.compression_ratio
