@@ -218,7 +218,7 @@ class KVCacheInfo:
         if model_family == KVCacheModelFamily.MINIMAX_M3:
             if "index_key" in name:
                 return KVCacheKind.INDEX
-            if "sparse" in layer_types[layer].lower():
+            if layer < len(layer_types) and "sparse" in layer_types[layer].lower():
                 return KVCacheKind.MSA
             return KVCacheKind.FA
 
