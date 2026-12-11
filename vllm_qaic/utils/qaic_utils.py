@@ -43,6 +43,7 @@ class KVCacheModelFamily(Enum):
     GENERIC = "generic"
     MINIMAX_M3 = "minimax_m3"
     DEEPSEEK_V4 = "deepseek_v4"
+    GLM = "glm"
 
 
 class KVCacheKind(Enum):
@@ -63,6 +64,8 @@ class KVCacheKind(Enum):
     HCA2 = "HCA2"
     HCA3 = "HCA3"
     SWA = "SWA"
+    GLM_CKV = "GLM_CKV"
+    GLM_KPE = "GLM_KPE"
 
     @property
     def granularity(self) -> KVGranularity:
@@ -99,11 +102,18 @@ class KVCacheInfo:
     context_parallel_size: int = 16
 
     def batch_axis(self, shape: tuple) -> int:
-        """DeepSeek rank-4 states fold the request row into axis 1, not CP."""
+        """T2/T3/T4 fold the request row into axis 1, with axis 0 held at a
+        constant size (DeepSeek's CSA/HCA states, GLM's compressed_kv/k_pe);
+        T0/T1 bindings keep the request row on axis 0.
+        """
         return int(
             len(shape) == 4
-            and self.model_family(self.model_type, self.model_architectures)
-            == KVCacheModelFamily.DEEPSEEK_V4
+            and self.transformation
+            in (
+                KVCacheTransformation.T2,
+                KVCacheTransformation.T3,
+                KVCacheTransformation.T4,
+            )
         )
 
     @staticmethod
@@ -125,6 +135,8 @@ class KVCacheInfo:
             return KVCacheModelFamily.MINIMAX_M3
         if any("deepseekv4" in value for value in names):
             return KVCacheModelFamily.DEEPSEEK_V4
+        if any("glmmoedsa" in value for value in names):
+            return KVCacheModelFamily.GLM
         return KVCacheModelFamily.GENERIC
 
     @classmethod
@@ -158,6 +170,8 @@ class KVCacheInfo:
             return name.startswith(("past_key", "past_value", "index_key"))
         if model_family == KVCacheModelFamily.DEEPSEEK_V4:
             return cls._deepseek_kind(name, layer=0) is not None
+        if model_family == KVCacheModelFamily.GLM:
+            return cls._glm_kind(name) is not None
         if use_legacy_slicing_spec:
             return binding_name.startswith(("past_key", "past_value", "index_key"))
         return generic_prefix in binding_name
@@ -182,6 +196,16 @@ class KVCacheInfo:
             return KVCacheKind.CSA3
         if "indexer_kv_state" in name or "indexer_score_state" in name:
             return KVCacheKind.CSA4
+        return None
+
+    @classmethod
+    def _glm_kind(cls, name: str) -> KVCacheKind | None:
+        if "indexer_key" in name:
+            return KVCacheKind.INDEX
+        if "compressed_kv" in name:
+            return KVCacheKind.GLM_CKV
+        if "k_pe" in name:
+            return KVCacheKind.GLM_KPE
         return None
 
     @classmethod
@@ -213,6 +237,10 @@ class KVCacheInfo:
 
         if model_family == KVCacheModelFamily.DEEPSEEK_V4:
             kind = cls._deepseek_kind(name, layer)
+            if kind is not None:
+                return kind
+        if model_family == KVCacheModelFamily.GLM:
+            kind = cls._glm_kind(name)
             if kind is not None:
                 return kind
         return KVCacheKind.FA
@@ -253,6 +281,12 @@ class KVCacheInfo:
                 KVCacheKind.HCA2: KVCacheTransformation.T3,
                 KVCacheKind.HCA3: KVCacheTransformation.T3,
                 KVCacheKind.SWA: KVCacheTransformation.T3,
+            }.get(kv_kind, KVCacheTransformation.T0)
+        elif model_family == KVCacheModelFamily.GLM:
+            transformation = {
+                KVCacheKind.INDEX: KVCacheTransformation.T1,
+                KVCacheKind.GLM_CKV: KVCacheTransformation.T3,
+                KVCacheKind.GLM_KPE: KVCacheTransformation.T3,
             }.get(kv_kind, KVCacheTransformation.T0)
         return cls(
             kv_kind=kv_kind,
@@ -323,13 +357,15 @@ class KVCacheInfo:
             KVCacheKind.HCA2,
             KVCacheKind.HCA3,
             KVCacheKind.SWA,
+            KVCacheKind.GLM_CKV,
+            KVCacheKind.GLM_KPE,
         ):
             if len(decode_shape) == 4:
                 batch, _, slots, features = decode_shape
             elif len(decode_shape) == 3:
                 batch, slots, features = decode_shape
             else:
-                raise ValueError(f"Unexpected DeepSeek KV shape: {decode_shape}")
+                raise ValueError(f"Unexpected KV shape: {decode_shape}")
             if (
                 self.transformation == KVCacheTransformation.T2
                 and self.sliding_window is not None
