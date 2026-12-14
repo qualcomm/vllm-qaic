@@ -71,6 +71,24 @@ def waveform(num_samples, sampling_rate):
     return (0.2 * np.sin(2 * np.pi * 440 * time)).astype(np.float32)
 
 
+def test_cohere_native_processor_rejects_wrong_sample_rate(processing_info):
+    processor = processing_info.get_hf_processor()
+    with pytest.raises(ValueError, match="sampling rate"):
+        processor(audio=[np.zeros(16000, dtype=np.float32)], sampling_rate=8000)
+
+
+def test_cohere_native_processor_owns_feature_validity(processing_info):
+    processor = processing_info.get_hf_processor()
+    output = processor(
+        audio=[waveform(16000, 16000)], sampling_rate=16000, return_tensors="pt"
+    )
+    assert output.input_features.shape[:2] == (1, 128)
+    assert output.length.dtype == torch.int64
+    assert output.length.shape == (1,)
+    assert 0 < output.length.item() <= output.input_features.shape[-1]
+    assert torch.count_nonzero(output.input_features[..., output.length.item() :]) == 0
+
+
 @pytest.mark.parametrize("valid_frames", [100, 126, 127, 128, 3499])
 @pytest.mark.parametrize("extra_samples", [0, 159])
 def test_cohere_native_values_lengths_and_token_budget(

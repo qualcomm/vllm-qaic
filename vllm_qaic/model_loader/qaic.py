@@ -1128,10 +1128,11 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 # Keep a private buffer for input/output swapping so device
                 # writes cannot modify the shared initial image index.
                 chunk_inputs["image_idx"] = chunk_inputs["image_idx"].copy()
-            if "feature_lengths" in chunk_inputs:
-                # QEff keeps the encoder feature length while decode uses a
-                # one-frame dummy feature tensor. The cross-attention mask is
-                # derived from this original request length.
+            if "feature_lengths" in chunk_inputs and (
+                "encoder_attention_mask_RetainedState" not in self.session.output_names
+            ):
+                # Legacy QPCs rebuild masks from lengths; newer QPCs retain
+                # encoder validity with their cross-attention state.
                 feature_lengths = chunk_inputs["feature_lengths"]
                 batch_index = int(batch_indices[i])
                 for decode_inputs in self.decode_batch_inputs_by_k.values():
@@ -1146,11 +1147,10 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
             prefill_ccl_id = 0
             for chunk in range(n_chunks):
-                if self.config.model_type == "cohere_asr" and chunk > 0:
-                    # Cohere's transcription prefix contains multiple decoder
-                    # tokens. The QPC encoder runs only with the first token;
-                    # its decode specialization reuses retained cross-attention
-                    # state for the remaining prefix tokens.
+                if chunk > 0 and "input_features" in chunk_inputs:
+                    # The first audio-prefix chunk initializes cross-attention
+                    # state. Later chunks use the loader's decode input to
+                    # reuse it while preserving the original feature lengths.
                     chunk_inputs["input_features"] = self.default_mm_kwargs[
                         "input_features"
                     ]

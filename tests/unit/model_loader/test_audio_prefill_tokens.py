@@ -17,6 +17,7 @@ from vllm_qaic.model_loader.qaic import QaicCausalLM
 class _Session:
     def __init__(self):
         self.input_names = []
+        self.output_names = []
         self.prefill_available_exec_objs = Queue()
         self.prefill_available_exec_objs.put(0)
         self.submissions = []
@@ -135,9 +136,12 @@ def _prefill_and_decode(model, prefix, offset):
 @pytest.mark.parametrize("language_id", [62, 28], ids=["en", "ar"])
 @pytest.mark.parametrize("punctuation_id", [5, 6])
 @pytest.mark.parametrize("offset", [0, 17])
+@pytest.mark.parametrize("model_type", ["cohere_asr", "other_audio"])
 def test_complete_prefix_preserves_tokens_positions_and_retained_audio(
-    model, language_id, punctuation_id, offset
+    model, language_id, punctuation_id, offset, model_type
 ):
+    # The synthetic name verifies serving depends on audio inputs, not the name.
+    model.config.model_type = model_type
     prefix = _cohere_prefix(language_id, punctuation_id)
     prefills, decode = _prefill_and_decode(model, prefix, offset)
     np.testing.assert_array_equal(
@@ -151,8 +155,36 @@ def test_complete_prefix_preserves_tokens_positions_and_retained_audio(
     for inputs in prefills[1:]:
         assert inputs["input_features"].shape == (1, 8, 1)
         np.testing.assert_array_equal(inputs["input_features"], 0)
+    for inputs in prefills:
+        np.testing.assert_array_equal(inputs["feature_lengths"], [31])
     np.testing.assert_array_equal(decode["feature_lengths"][0], 31)
     assert decode["position_ids"][0, 0] == offset + len(prefix)
+
+
+def test_audio_prefix_uses_decode_default_without_optional_length_binding(model):
+    model.config.model_type = "other_audio"
+    model.decode_batch_inputs_by_k[0].pop("feature_lengths")
+    prefills = _run_prefill(
+        model,
+        np.array([4, 16, 62], np.int64),
+        np.arange(3, dtype=np.int64),
+        mm_kwargs_list=[{"input_features": np.ones((1, 8, 32), np.float16)}],
+    )
+    np.testing.assert_array_equal(prefills[0]["input_features"], 1)
+    for inputs in prefills[1:]:
+        np.testing.assert_array_equal(
+            inputs["input_features"], model.default_mm_kwargs["input_features"]
+        )
+    assert all("feature_lengths" not in inputs for inputs in prefills)
+
+
+def test_retained_encoder_mask_does_not_copy_lengths_into_decode(model):
+    model.session.output_names = ["encoder_attention_mask_RetainedState"]
+    original = model.decode_batch_inputs_by_k[0]["feature_lengths"].copy()
+    prefills, decode = _prefill_and_decode(model, _cohere_prefix(), 0)
+    np.testing.assert_array_equal(prefills[0]["feature_lengths"], [31])
+    np.testing.assert_array_equal(decode["feature_lengths"], original)
+    assert "encoder_attention_mask" not in decode
 
 
 @pytest.mark.parametrize(
@@ -213,8 +245,12 @@ def test_whisper_existing_single_start_token_behavior_is_unchanged(model):
 def test_generic_text_prefill_padding_is_unchanged(model):
     model.config.model_type = "generic_text"
     model.prefill_seq_len = 4
+    model.default_mm_kwargs = None
     tokens = np.array([4, 16, 62, 9, 11, 13], np.int64)
-    prefills = _run_prefill(model, tokens, np.arange(6, dtype=np.int64))
+    prefills = _run_prefill(
+        model, tokens, np.arange(6, dtype=np.int64), mm_kwargs_list=[{}]
+    )
+    assert all("input_features" not in inputs for inputs in prefills)
     np.testing.assert_array_equal(
         np.concatenate([inputs["input_ids"].ravel() for inputs in prefills]),
         [4, 16, 62, 9, 11, 13, -1, -1],

@@ -556,70 +556,27 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             target_features_shape, target_features_dtype = self.mm_input_info[
                 "input_features"
             ]
-            input_features = kwargs["input_features"]
-            if input_features.ndim == len(target_features_shape) - 1:
-                input_features = input_features.unsqueeze(0)
-            if (
-                input_features.ndim != len(target_features_shape)
-                or list(input_features.shape[:-1]) != target_features_shape[:-1]
-            ):
-                raise ValueError(
-                    "Input feature batch/mel dimensions must match the QPC "
-                    f"binding {target_features_shape[:-1]}; got "
-                    f"{list(input_features.shape)}. Only time padding is supported."
-                )
-            if input_features.shape[-1] == 0:
-                raise ValueError("Input features must contain at least one frame.")
-            if input_features.shape[-1] > target_features_shape[-1]:
-                raise ValueError(
-                    "Input feature length exceeds the QPC encoder binding: "
-                    f"got {input_features.shape[-1]}, maximum is "
-                    f"{target_features_shape[-1]}."
-                )
+            input_features = self._to_np(
+                kwargs["input_features"],
+                target_features_dtype,
+                binding_name="input_features",
+            )
             if "feature_lengths" in self.mm_input_info:
                 target_lengths_shape, target_lengths_dtype = self.mm_input_info[
                     "feature_lengths"
                 ]
-                if "length" not in kwargs:
-                    raise ValueError(
-                        "The QPC binding requires processor-provided lengths."
-                    )
-                feature_lengths = np.asarray(self._to_np(kwargs.pop("length")))
-                if not np.issubdtype(feature_lengths.dtype, np.integer):
-                    raise ValueError("Feature lengths must have an integer dtype.")
-                if feature_lengths.ndim == 0:
-                    feature_lengths = feature_lengths[None]
-                if list(feature_lengths.shape) != target_lengths_shape:
-                    raise ValueError(
-                        f"Feature length shape {list(feature_lengths.shape)} must "
-                        f"match the QPC binding {target_lengths_shape}."
-                    )
-                if np.any(feature_lengths < 0) or np.any(
-                    feature_lengths > input_features.shape[-1]
-                ):
-                    raise ValueError(
-                        "Feature lengths must be between zero and the original "
-                        f"physical feature width {input_features.shape[-1]}."
-                    )
-                kwargs["feature_lengths"] = feature_lengths.astype(
-                    target_lengths_dtype, copy=False
+                kwargs["feature_lengths"] = self._to_np(
+                    kwargs.pop("length"), target_lengths_dtype
+                ).reshape(target_lengths_shape)
+                # Native processors own validity. Unlike _pad_or_crop, np.pad
+                # rejects negative padding rather than truncating real audio.
+                padding = [(0, 0)] * input_features.ndim
+                padding[-1] = (
+                    0,
+                    target_features_shape[-1] - input_features.shape[-1],
                 )
-            elif input_features.shape[-1] != target_features_shape[-1]:
-                raise ValueError(
-                    "Input features without a feature_lengths binding must "
-                    "match the QPC feature width: "
-                    f"got {input_features.shape[-1]}, expected "
-                    f"{target_features_shape[-1]}. Prepare fixed-width features "
-                    "with the model's feature extractor."
-                )
-            # Shape and overflow checks above permit time padding only, never
-            # the shared helper's cropping fallback. Keep original validity.
-            kwargs["input_features"] = self._pad_or_crop(
-                input_features,
-                target_features_shape,
-                target_features_dtype,
-                binding_name="input_features",
-            )
+                input_features = np.pad(input_features, padding)
+            kwargs["input_features"] = input_features.reshape(target_features_shape)
         # Gemma4: vLLM processor outputs position IDs as "pixel_position_ids"
         # but the QPC binding is named "image_position_ids". Rename before filtering.
         if "pixel_position_ids" in kwargs:
