@@ -1815,6 +1815,8 @@ def _derive_dflash_config(vllm_config) -> None:
         return
     dlm_hf = spec_config.draft_model_config.hf_config
     is_dflash2 = "DFlash2DraftModel" in (getattr(dlm_hf, "architectures", None) or [])
+    # Defence in depth: QaicPlatform.check_and_update_config rejects DFlash
+    # with kv_transfer_config first (test_dflash_multimodal.py).
     if is_dflash2 and getattr(vllm_config, "kv_transfer_config", None):
         raise ValueError("DFlash2 currently supports non-disaggregated serving only.")
     dflash_section = getattr(dlm_hf, "dflash_config", None)
