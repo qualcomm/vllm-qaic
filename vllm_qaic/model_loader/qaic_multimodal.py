@@ -7,6 +7,7 @@ import importlib
 import inspect
 import math
 from collections.abc import Iterator, Set
+from typing import cast
 
 import numpy as np
 import torch
@@ -556,17 +557,21 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             target_features_shape, target_features_dtype = self.mm_input_info[
                 "input_features"
             ]
-            input_features = self._to_np(
-                kwargs["input_features"],
-                target_features_dtype,
-                binding_name="input_features",
+            input_features = cast(
+                np.ndarray,
+                self._to_np(
+                    kwargs["input_features"],
+                    target_features_dtype,
+                    binding_name="input_features",
+                ),
             )
             if "feature_lengths" in self.mm_input_info:
                 target_lengths_shape, target_lengths_dtype = self.mm_input_info[
                     "feature_lengths"
                 ]
-                kwargs["feature_lengths"] = self._to_np(
-                    kwargs.pop("length"), target_lengths_dtype
+                kwargs["feature_lengths"] = cast(
+                    np.ndarray,
+                    self._to_np(kwargs.pop("length"), target_lengths_dtype),
                 ).reshape(target_lengths_shape)
                 # Native processors own validity. Unlike _pad_or_crop, np.pad
                 # rejects negative padding rather than truncating real audio.
