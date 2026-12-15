@@ -225,7 +225,7 @@ def mm_input(model_name: str):
         ]
 
     prompts = [
-        "What's in this image?",
+        "Describe this image in detail.",
         "What is the content of this image",
         "Describe this image in detail please.",
     ]

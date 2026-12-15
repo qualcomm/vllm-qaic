@@ -1175,6 +1175,8 @@ class QaicPlatform(Platform):
         )
         if model_config.multimodal_config is not None and not ec_enabled:
             model_config.multimodal_config.mm_processor_cache_gb = 0
+        if model_config.multimodal_config is not None:
+            model_config.multimodal_config.mm_device_do_normalize = False
 
         is_vision_encoder = (
             model_config.runner_type == "pooling"
