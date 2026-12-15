@@ -197,42 +197,84 @@ def test_commit_true_after_commit_false_keeps_position_counter_in_sync(
     assert proposer._req_state["req_a"].position_counter == 8
 
 
-def test_candidates_from_prefill_frozen_on_closed_gate(block_size, decode_bsz):
-    """Regression for the prefill-desync case: a request fresh from prefill
-    (candidates_from_prefill=True) must not freeze on a commit=False step. Before
-    the fix it hit `continue` — no DLM forward, position_counter pinned — while
-    the TLM kept advancing it, so its cached drafts and KV went stale. The fix
-    discards the un-servable prefill drafts and advances the KV like any other
-    active request."""
-    proposer, session = _make_proposer(decode_bsz, block_size)
-    input_batch = _FakeInputBatch(
-        req_ids=["fresh_r"],
-        num_prompt_tokens=[10],
-        num_tokens_no_spec=[15],  # in decode phase
+@pytest.mark.parametrize("commit", [False, True])
+@pytest.mark.parametrize("target_width", [4, 8])
+@pytest.mark.parametrize("skipped_decode_steps", [0, 2])
+def test_first_proposal_after_prefill_preserves_target_alignment(
+    commit, target_width, skipped_decode_steps
+):
+    proposer = _prep_prefill_proposer(2, 4)
+    proposer.target_seq_len = target_width
+    proposer.num_sub_blocks = proposer.tlm_prefill_seq_len // target_width
+    proposer._dlm_position_ids_target = np.full((2, target_width), -1, dtype=np.int64)
+    proposer._dlm_target_hidden = np.zeros((2, target_width, 8), dtype=np.float32)
+    recorder = _RecordingSession(proposer._dlm_logits_buf, proposer.vocab_size)
+    proposer.model.session = recorder
+    prompt_len = 10
+    # Encode the source position in each hidden row to detect shifted writes.
+    prompt_hidden = np.repeat(
+        np.arange(prompt_len, dtype=np.float32)[:, None], proposer.hidden_size, axis=1
     )
-    batch_indices = np.array([0], dtype=np.int64)
-    target_hidden = np.zeros((1, block_size, proposer.hidden_size), dtype=np.float32)
+    # Ported from #232, which uses queue_prefill(); this branch feeds prefill
+    # through build_prefill_pending() + update_prefill_kv() like the runner does.
+    width = proposer.tlm_prefill_seq_len
+    chunks = np.zeros(
+        (-(-prompt_len // width), 1, width, proposer.hidden_size), dtype=np.float32
+    )
+    chunks.reshape(-1, proposer.hidden_size)[:prompt_len] = prompt_hidden
+    proposer.build_prefill_pending(
+        np.array([prompt_len]),
+        np.arange(prompt_len),
+        np.array([1]),
+        np.array([False]),
+        np.zeros((1, proposer.vocab_size)),
+        list(chunks),
+        ["fresh"],
+    )
+    proposer.update_prefill_kv()
+    batch = _FakeInputBatch(["fresh"], [prompt_len], [prompt_len + 1])
+    hidden = np.full((1, 4, proposer.hidden_size), -100, dtype=np.float32)
+    hidden[0, 0] = prompt_len - 1
+    drafts = proposer.propose(batch, [[7]], np.array([1]), hidden, commit=commit)
+    state = proposer._req_state["fresh"]
+    assert recorder.run_count == -(-prompt_len // target_width)
+    assert state.position_counter == prompt_len - 1
+    assert not state.candidates_from_prefill
+    assert len(drafts[0]) == (3 if commit else 0)
+    if not commit:
+        assert state.dlm_candidates is None
 
-    st = proposer._state_for("fresh_r")
-    st.position_counter = 20
-    st.candidates_from_prefill = True
-    st.dlm_candidates = np.arange(block_size, dtype=np.int64)
+    # The first real decode consumes the seed at P, not the prompt token P-1.
+    # Closed-gate decode steps still write KV; reopening the gate must not shift it.
+    next_position = prompt_len
+    for step in range(skipped_decode_steps + 1):
+        accepted = 2 if commit and step == 0 else 1
+        hidden.fill(-100)
+        hidden[0, :accepted] = np.arange(
+            next_position, next_position + accepted, dtype=np.float32
+        )[:, None]
+        next_commit = step == skipped_decode_steps
+        batch.num_tokens_no_spec[0] = next_position + accepted + 1
+        calls_before = recorder.run_count
+        drafts = proposer.propose(
+            batch, [list(range(accepted))], np.array([1]), hidden, commit=next_commit
+        )
+        assert recorder.run_count == calls_before + 1
+        assert len(drafts[0]) == (3 if next_commit else 0)
+        next_position += accepted
+        assert state.position_counter == next_position - 1
 
-    draft_token_ids = proposer.propose(
-        input_batch, [[101]], batch_indices, target_hidden, commit=False
-    )
-
-    assert session.run_count == 1, (
-        "commit=False on a candidates_from_prefill request must still issue the "
-        "DLM forward instead of freezing on the cached-candidates skip-path."
-    )
-    assert st.position_counter == 21, (
-        "position_counter did not advance on a closed-gate step — the DLM KV "
-        "would fall behind the TLM for a freshly-prefilled request."
-    )
-    assert st.candidates_from_prefill is False
-    assert st.dlm_candidates is None, "stale prefill drafts must be discarded"
-    assert draft_token_ids == [[]]
+    written_positions = []
+    for inputs in recorder.input_calls:
+        positions = inputs["position_ids_target"][0]
+        valid = positions >= 0
+        np.testing.assert_array_equal(
+            inputs["target_hidden"][0, valid, 0], positions[valid]
+        )
+        assert inputs["batch_index"][0, 0] == 1
+        assert np.all(inputs["position_ids_target"][1] == -1)
+        written_positions.extend(positions[valid].tolist())
+    assert written_positions == list(range(next_position))
 
 
 def test_candidates_from_prefill_served_on_open_gate(block_size, decode_bsz):
