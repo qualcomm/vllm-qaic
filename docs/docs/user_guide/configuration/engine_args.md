@@ -54,9 +54,10 @@ LLM(
 
 !!! note "DFlash with multimodal models"
     In AOT mode, supported VLMs can combine `draft_override_qaic_config` with
-    `height`/`width` when `speculative_config.method="dflash"` and
-    `async_scheduling=False`. Other speculative decoding methods, including
-    `draft_model`, are not supported with VLMs. See
+    `height`/`width` when `speculative_config.method="dflash"`. Async
+    scheduling is not supported with AOT speculative decoding; QAIC disables it
+    automatically and logs a warning. Other speculative decoding methods,
+    including `draft_model`, are not supported with VLMs. See
     [DFlash Speculative Decoding](../features/speculative_decoding.md#dflash-speculative-decoding).
 
 ### `override_qaic_config` Fields

@@ -734,8 +734,6 @@ class QaicPlatform(Platform):
                     "QAIC multimodal speculative decoding currently supports "
                     "DFlash with Qwen3.5, Qwen3.5-MoE, Qwen3-VL, and Gemma4 only."
                 )
-            if scheduler_config.async_scheduling:
-                raise ValueError("Multimodal DFlash requires async_scheduling=False.")
 
         if (
             cls.is_aot

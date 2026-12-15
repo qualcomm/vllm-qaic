@@ -132,10 +132,15 @@ docker run --rm -it --network host \
 !!! note "VLM draft-model support"
     In AOT mode, DFlash supports Qwen3.5 dense, Qwen3.5-MoE, Qwen3-VL, and Gemma4
     VLM targets with a compatible DFlash draft checkpoint. Set
-    `speculative_config.method="dflash"` and `async_scheduling=False` on the
-    language decoder; the vision encoder runs separately without speculative
-    decoding. Other methods, including `draft_model`, are not supported with
-    VLMs. See [Multimodal Inference](multimodal.md) for the vision/language setup.
+    `speculative_config.method="dflash"` on the language decoder; the vision
+    encoder runs separately without speculative decoding. Other methods,
+    including `draft_model`, are not supported with VLMs. See
+    [Multimodal Inference](multimodal.md) for the vision/language setup.
+
+!!! note "Async scheduling"
+    Async scheduling is not supported with speculative decoding in AOT mode.
+    QAIC disables it automatically and logs a warning, so passing
+    `async_scheduling=False` is optional.
 
 DFlash uses a block-diffusion draft LM (DLM) that proposes an entire block of candidate tokens per step in a single batched forward pass, conditioned on the target model's (TLM) hidden states. The DLM's `block_size` sets `num_speculative_tokens` (`= block_size - 1`):
 

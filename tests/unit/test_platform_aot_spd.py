@@ -8,9 +8,11 @@
 from types import SimpleNamespace
 
 import pytest
+from vllm.config import CompilationMode
 
 from vllm_qaic import platform as qaic_platform
 from vllm_qaic.platform import QaicPlatform
+from vllm_qaic.utils.qaic_utils import DFLASH_VLM_MODEL_TYPES
 
 METHODS = ["ngram", "suffix", "draft_model", "dflash"]
 
@@ -57,3 +59,79 @@ def test_dynamic_speculative_decoding_is_rejected():
     config = _vllm_config("ngram", async_scheduling=False, dynamic=True)
     with pytest.raises(ValueError, match="Dynamic speculative decoding"):
         QaicPlatform._check_aot_speculative_config(config)
+
+
+# --- Multimodal speculative-decoding gate in check_and_update_config ---
+
+_VLM_TYPES = sorted(DFLASH_VLM_MODEL_TYPES)
+
+
+def _multimodal_spd_config(method, model_type, async_scheduling):
+    """Minimal AOT VllmConfig stand-in for a multimodal SpD target."""
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method=method,
+            uses_dynamic_speculative_decoding=lambda: False,
+            max_num_new_slots_for_drafting=0,
+        ),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=async_scheduling,
+            max_num_seqs=1,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=8192,
+            max_num_scheduled_tokens=None,
+        ),
+        model_config=SimpleNamespace(
+            is_multimodal_model=True,
+            hf_config=SimpleNamespace(model_type=model_type),
+            runner_type="generate",
+            enforce_eager=False,
+            max_model_len=4096,
+        ),
+        device_config=SimpleNamespace(device_type="qaic", device=None),
+        parallel_config=SimpleNamespace(worker_cls="auto", world_size=1),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        additional_config={},
+        kv_transfer_config=None,
+        lora_config=None,
+        cache_config=None,
+    )
+
+
+@pytest.fixture
+def aot_platform(monkeypatch, warnings):
+    monkeypatch.setattr(QaicPlatform, "is_aot", True)
+    # Downstream multimodal setup is out of scope for the SpD gate.
+    monkeypatch.setattr(
+        QaicPlatform, "_configure_multimodal_model", classmethod(lambda *a: None)
+    )
+    return warnings
+
+
+@pytest.mark.parametrize("method", ["draft_model", "ngram", "suffix"])
+@pytest.mark.parametrize("model_type", _VLM_TYPES)
+def test_multimodal_spd_rejects_non_dflash_methods(aot_platform, method, model_type):
+    config = _multimodal_spd_config(method, model_type, async_scheduling=False)
+    with pytest.raises(ValueError, match="supports DFlash with"):
+        QaicPlatform.check_and_update_config(config)
+
+
+@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "llava", "gemma3", "mllama"])
+def test_multimodal_dflash_rejects_unsupported_vlm_types(aot_platform, model_type):
+    assert model_type not in DFLASH_VLM_MODEL_TYPES
+    config = _multimodal_spd_config("dflash", model_type, async_scheduling=False)
+    with pytest.raises(ValueError, match="supports DFlash with"):
+        QaicPlatform.check_and_update_config(config)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize("model_type", _VLM_TYPES)
+def test_multimodal_dflash_async_scheduling_is_auto_disabled(
+    aot_platform, model_type, async_scheduling
+):
+    # vLLM >= 0.30 defaults async on for dflash; QAIC AOT corrects it instead
+    # of rejecting the config, so passing async_scheduling=False is optional.
+    config = _multimodal_spd_config("dflash", model_type, async_scheduling)
+    QaicPlatform.check_and_update_config(config)
+    assert config.scheduler_config.async_scheduling is False
+    assert len(aot_platform) == int(async_scheduling)

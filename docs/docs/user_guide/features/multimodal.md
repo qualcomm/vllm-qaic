@@ -100,7 +100,9 @@ outputs = llm_lang.generate(inputs, SamplingParams(temperature=0.0, max_tokens=6
 
 Draft-model speculative decoding with VLMs is supported specifically through
 **DFlash** in AOT mode. Use `speculative_config.method="dflash"`, not
-`"draft_model"`, on the language decoder and set `async_scheduling=False`.
+`"draft_model"`, on the language decoder. Async scheduling is not supported
+with AOT speculative decoding; QAIC disables it automatically and logs a
+warning, so passing `async_scheduling=False` is optional.
 The vision encoder remains a separate instance without speculative decoding.
 See [DFlash Speculative Decoding](speculative_decoding.md#dflash-speculative-decoding)
 for supported model families and draft configuration.
