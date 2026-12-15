@@ -634,7 +634,11 @@ class QAICInferenceSession:
             buff_map,
             index,
         )
-        if self.model_family == KVCacheModelFamily.DEEPSEEK_V4:
+        if self.model_family in (
+            KVCacheModelFamily.MINIMAX_M3,
+            KVCacheModelFamily.DEEPSEEK_V4,
+            KVCacheModelFamily.GLM,
+        ):
             self._kv_handoff_buffers.setdefault(index, []).extend(kv_cache_buffers)
         return result
 
@@ -776,7 +780,10 @@ class QAICInferenceSession:
             batch_index = int(inputs["batch_index"].item())
             buff_map = self.prefill_buff_map[:-1]
             slicing_spec_handle = None
-            if self.model_family == KVCacheModelFamily.DEEPSEEK_V4:
+            if self.model_family in (
+                KVCacheModelFamily.DEEPSEEK_V4,
+                KVCacheModelFamily.GLM,
+            ):
                 # Bind actual output sizes as well as the input sizes on Decode.
                 slicing_spec_handle = self.build_slicing_spec_handle_from_buffers(
                     dict(

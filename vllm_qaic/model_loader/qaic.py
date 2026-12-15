@@ -195,6 +195,15 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             if sparse_attention_config
             else None
         )
+        if (
+            self.index_block_size is None
+            and KVCacheInfo.model_family(config.model_type, self.model_arch_hf)
+            == KVCacheModelFamily.GLM
+        ):
+            # GLM's indexer has no HF-config block-size field (it selects
+            # tokens via index_topk, not DeepSeek-style sparse_block_size);
+            # its KV-handoff reshape is block_size-1 granular.
+            self.index_block_size = 1
         self.decode_bsz = vllm_config.scheduler_config.max_num_seqs
         self.full_batch_size = vllm_config.scheduler_config.max_num_seqs
         self.prefill_bsz = 1
