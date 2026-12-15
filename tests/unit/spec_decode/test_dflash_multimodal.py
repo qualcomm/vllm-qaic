@@ -22,7 +22,7 @@ from vllm_qaic.platform import QaicPlatform
 
 @pytest.mark.parametrize("nested_block_size", [False, True])
 @pytest.mark.parametrize("fail_generate", [False, True])
-@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3_vl"])
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3_vl", "gemma4"])
 @pytest.mark.parametrize("custom_options", [False, True])
 @pytest.mark.parametrize("dflash2", [False, True])
 @pytest.mark.parametrize("thinking", [None, "--enable-thinking", "--disable-thinking"])
@@ -48,8 +48,14 @@ def test_simple_vlm_example(
             else {"block_size": 16}
         ),
     )
+    is_qwen = model_type != "gemma4"
     grid = np.array([[1, 28, 28]])
-    processor = Mock(return_value={"image_grid_thw": grid})
+    # Gemma4's processor emits no image_grid_thw.
+    processor = Mock(
+        return_value={"image_grid_thw": grid}
+        if is_qwen
+        else {"pixel_values": np.zeros((1, 4, 768)), "image_position_ids": None}
+    )
     processor.apply_chat_template.return_value = "formatted image prompt"
     embeddings = np.zeros((1, 196, 32), dtype=np.float32)
     vision, target = Mock(), Mock()
@@ -158,8 +164,22 @@ def test_simple_vlm_example(
         fetch_image.assert_called_once()
     request = target.generate.call_args.args[0][0]
     assert request["prompt"] == "formatted image prompt"
-    assert request["multi_modal_data"]["image"]["image_embeds"] is embeddings
-    assert request["multi_modal_data"]["image"]["image_grid_thw"] is grid
+    pixel_kwargs = {"min_pixels": 448**2, "max_pixels": 448**2} if is_qwen else {}
+    for llm_config in (vision_config, target_config):
+        assert llm_config["mm_processor_kwargs"] == pixel_kwargs
+    for compile_config in (target_compile, vision_compile):
+        assert ("height" in compile_config) is is_qwen
+        assert ("width" in compile_config) is is_qwen
+    assert ("node_precision_info" in target_compile) is not is_qwen
+    if is_qwen:
+        assert processor.call_args.kwargs["min_pixels"] == 448**2
+        assert processor.call_args.kwargs["max_pixels"] == 448**2
+        assert request["multi_modal_data"]["image"]["image_embeds"] is embeddings
+        assert request["multi_modal_data"]["image"]["image_grid_thw"] is grid
+    else:
+        # A bare embedding tensor; QAIC's Gemma4 processor sizes the placeholder
+        # from it and needs no grid.
+        assert request["multi_modal_data"]["image"] is embeddings
     vision.llm_engine.engine_core.shutdown.assert_called_once()
     target.llm_engine.engine_core.shutdown.assert_called_once()
 

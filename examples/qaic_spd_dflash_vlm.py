@@ -56,6 +56,8 @@ def main(argv: list[str] | None = None) -> None:
     dlm_devices = [4, 5, 6, 7]
     vision_devices = [8, 9, 10, 11]
     target_config = AutoConfig.from_pretrained(tlm_repo)
+    # Qwen VLMs take a fixed pixel budget and an image grid; Gemma4 needs neither.
+    is_qwen = target_config.model_type != "gemma4"
     draft_config = AutoConfig.from_pretrained(dlm_repo)
     is_dflash2 = "DFlash2DraftModel" in (
         getattr(draft_config, "architectures", None) or []
@@ -71,7 +73,9 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     processor = AutoProcessor.from_pretrained(tlm_repo)
-    processor_kwargs = {"min_pixels": image_size**2, "max_pixels": image_size**2}
+    processor_kwargs = (
+        {"min_pixels": image_size**2, "max_pixels": image_size**2} if is_qwen else {}
+    )
     if Path(args.image).is_file():
         with Image.open(args.image) as local_image:
             image = local_image.convert("RGB")
@@ -92,9 +96,10 @@ def main(argv: list[str] | None = None) -> None:
         add_generation_prompt=True,
         enable_thinking=args.enable_thinking,
     )
-    grid = processor(
-        text=prompt, images=image, return_tensors="pt", **processor_kwargs
-    )["image_grid_thw"]
+    if is_qwen:
+        grid = processor(
+            text=prompt, images=image, return_tensors="pt", **processor_kwargs
+        )["image_grid_thw"]
 
     common = dict(
         model=tlm_repo,
@@ -109,8 +114,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     compile_config = {
         "prefill_seq_len": seq_len,
-        "height": image_size,
-        "width": image_size,
+        **({"height": image_size, "width": image_size} if is_qwen else {}),
         "aic_enable_depth_first": False,
         "mxfp6_matmul": True,
         "mxint8_kv_cache": True,
@@ -184,10 +188,10 @@ def main(argv: list[str] | None = None) -> None:
                 {
                     "prompt": prompt,
                     "multi_modal_data": {
-                        "image": {
-                            "image_embeds": embeddings,
-                            "image_grid_thw": grid,
-                        }
+                        "image": {"image_embeds": embeddings, "image_grid_thw": grid}
+                        if is_qwen
+                        # Gemma4 sizes its image placeholder from the embeddings.
+                        else embeddings
                     },
                 }
             ],
