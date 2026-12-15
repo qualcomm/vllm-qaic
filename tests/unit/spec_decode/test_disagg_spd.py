@@ -757,9 +757,8 @@ def test_disagg_compile_forwards_nested_qaic_config_to_qeff(
     ):
         compiled = qaic_model_loader._get_qaic_compile_config(config, "default")
 
-    expected = {**user_qaic_config, "blocking_mode": ""}
-    assert compiled.qaic_config == expected
-    assert compiled.cfg["qaic_config"] == expected
+    assert compiled.qaic_config == user_qaic_config
+    assert compiled.cfg["qaic_config"] == user_qaic_config
     assert config.additional_config["override_qaic_config"] == override
 
 
