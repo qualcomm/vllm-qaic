@@ -218,7 +218,6 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_NO_PROGRESS=1 \
     UV_HTTP_TIMEOUT=500 \
-    UV_INDEX_STRATEGY=unsafe-best-match \
     UV_CACHE_DIR=/var/cache/uv
 
 # Rust toolchain from the COPY above. Not leaked into release/ci/dev/wheel —
