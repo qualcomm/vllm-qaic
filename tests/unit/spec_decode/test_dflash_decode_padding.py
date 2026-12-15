@@ -15,7 +15,8 @@ from vllm_qaic.worker.model_runner import QaicModelRunnerAoT
 
 
 @pytest.mark.parametrize(
-    "uses_mrope,with_prefill", [(False, False), (False, True), (True, False)]
+    "uses_mrope,with_prefill",
+    [(False, False), (False, True), (True, False), (True, True)],
 )
 @pytest.mark.parametrize("signal_count", [1, 7, 16])
 @pytest.mark.parametrize("method", ["dflash", "draft_model", "ngram"])
@@ -24,10 +25,13 @@ def test_decode_padding_ignores_stale_positive_token_ids(
     monkeypatch, uses_mrope, with_prefill, signal_count, method, missing_signal
 ):
     block_size, ctx_len = 16, 4096
-    num_decodes = 1 if uses_mrope else 2
+    # Two decode rows: row 0 is scheduled with ``signal_count`` tokens and
+    # padded to active_k + 1, so every later row (and the prefill row) only
+    # lands at the right offset if per-row inputs use the padded layout.
+    num_decodes = 2
     req_ids = [f"decode_{i}" for i in range(num_decodes)]
-    counts = [signal_count] + ([3] if num_decodes == 2 else [])
-    computed = [ctx_len - signal_count] + ([20] if num_decodes == 2 else [])
+    counts = [signal_count, 3]
+    computed = [ctx_len - signal_count, 20]
     if with_prefill:
         req_ids.append("prefill")
         counts.append(5)
@@ -48,8 +52,7 @@ def test_decode_padding_ignores_stale_positive_token_ids(
     token_table = torch.full(
         (num_reqs, ctx_len + block_size - 1), 42, dtype=torch.int64
     )
-    if num_decodes == 2:
-        token_table[1, computed[1] + 1] = -1
+    token_table[1, computed[1] + 1] = -1
     original_table = token_table.clone()
     computed_tensor = torch.tensor(computed, dtype=torch.int64)
     mrope = torch.full((3, 128), 7777, dtype=torch.int64)
@@ -91,10 +94,13 @@ def test_decode_padding_ignores_stale_positive_token_ids(
                 num_tokens=c + n,
                 prompt_token_ids=list(range(10)),
                 prompt_embeds=None,
-                mrope_positions=torch.zeros((3, 10), dtype=torch.int64),
-                mrope_position_delta=0,
+                # Distinctive per-request mrope values so a row reading another
+                # request's slice is detectable.
+                mrope_positions=1000 * (i + 1)
+                + torch.arange(30, dtype=torch.int64).repeat(3, 1),
+                mrope_position_delta=-(i + 1) * 100,
             )
-            for r, c, n in zip(req_ids, computed, counts, strict=True)
+            for i, (r, c, n) in enumerate(zip(req_ids, computed, counts, strict=True))
         },
         synchronize_input_prep=nullcontext,
         execute_model_state=None,
@@ -185,14 +191,39 @@ def test_decode_padding_ignores_stale_positive_token_ids(
             expected[counts[row] :] = -1
         expected[ids[row] == -1] = -1
         np.testing.assert_array_equal(positions[0, row], expected)
+        if uses_mrope:
+            # Decode rows are pure completion: upstream
+            # get_next_input_positions_tensor gives computed + delta + arange
+            # on all three mrope axes for the real (scheduled) slots.
+            delta = runner.requests[req_ids[row]].mrope_position_delta
+            real = expected[: counts[row]] != -1
+            expected_mrope = (computed[row] + delta + np.arange(counts[row]))[real]
+            for axis in range(1, 4):
+                np.testing.assert_array_equal(
+                    positions[axis, row, : counts[row]][real],
+                    expected_mrope,
+                    err_msg=f"mrope axis {axis - 1} of decode row {row}",
+                )
         if method == "dflash":
-            np.testing.assert_array_equal(
-                positions[:, row], np.broadcast_to(expected, positions[:, row].shape)
-            )
+            if not uses_mrope:
+                np.testing.assert_array_equal(
+                    positions[:, row],
+                    np.broadcast_to(expected, positions[:, row].shape),
+                )
             assert np.all(positions[:, row, counts[row] :] == -1)
             assert np.all((positions[0, row] == -1) | (positions[0, row] < ctx_len))
     if with_prefill:
         prefill = next(call for call in calls if call["is_prompt"])
-        np.testing.assert_array_equal(prefill["positions"], np.arange(5))
+        if uses_mrope:
+            req = runner.requests["prefill"]
+            assert prefill["positions"].shape == (4, 5)
+            np.testing.assert_array_equal(prefill["positions"][0], np.arange(5))
+            np.testing.assert_array_equal(
+                prefill["positions"][1:],
+                req.mrope_positions[:, computed[-1] : computed[-1] + 5].numpy(),
+                err_msg="prefill mrope positions",
+            )
+        else:
+            np.testing.assert_array_equal(prefill["positions"], np.arange(5))
         np.testing.assert_array_equal(prefill["input_ids"], np.full(5, 42))
     torch.testing.assert_close(token_table, original_table)
