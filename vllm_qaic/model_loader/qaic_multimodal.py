@@ -23,6 +23,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.tasks import PoolingTask
 from vllm.v1.outputs import PoolerOutput
 from vllm.v1.pool.metadata import PoolingMetadata
+from vllm_qaic.utils.qaic_utils import DFLASH_HYBRID_MODEL_TYPES
 
 from .qaic import QaicCausalLM
 
@@ -76,10 +77,9 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         self.mm_input_info: dict[str, tuple[list[int], np.dtype]] = {}
         self.mm_output_info: dict[str, tuple[list[int], np.dtype]] = {}
         self.is_dflash_vlm = self.is_dflash_target
-        self.dflash_hybrid = self.is_dflash_vlm and self.config.model_type in {
-            "qwen3_5",
-            "qwen3_5_moe",
-        }
+        self.dflash_hybrid = (
+            self.is_dflash_vlm and self.config.model_type in DFLASH_HYBRID_MODEL_TYPES
+        )
         self._dflash_decode_slots: np.ndarray | None = None
 
         if self.uses_mrope:

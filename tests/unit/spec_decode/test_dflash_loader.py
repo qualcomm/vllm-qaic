@@ -498,6 +498,18 @@ def test_dflash_registry_separates_vlm_from_text_architectures():
     assert {"qwen3", "llama", "gpt_oss"} == DFLASH_MODEL_TYPES - DFLASH_VLM_MODEL_TYPES
 
 
+def test_dflash_hybrid_types_are_vlm_types():
+    # The compile-time 2B-verify graph and the runtime replay path both key on
+    # this set; a hybrid outside the VLM set would compile a graph no runner uses.
+    from vllm_qaic.utils.qaic_utils import (
+        DFLASH_HYBRID_MODEL_TYPES,
+        DFLASH_VLM_MODEL_TYPES,
+    )
+
+    assert {"qwen3_5", "qwen3_5_moe"} == DFLASH_HYBRID_MODEL_TYPES
+    assert DFLASH_HYBRID_MODEL_TYPES <= DFLASH_VLM_MODEL_TYPES
+
+
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("role", ["target", "draft"])
 def test_dflash_rejects_unsupported_target_before_loading(cached, role):

@@ -22,6 +22,8 @@ logger = init_logger(__name__)
 # Gemma4 dense/MoE share "gemma4"; Qwen3.6 MoE uses "qwen3_5_moe".
 DFLASH_VLM_MODEL_TYPES = frozenset({"gemma4", "qwen3_vl", "qwen3_5", "qwen3_5_moe"})
 DFLASH_MODEL_TYPES = DFLASH_VLM_MODEL_TYPES | frozenset({"qwen3", "llama", "gpt_oss"})
+# Qwen3.5 GDN hybrids: verify replays the previous block, so verify graph is 2B wide.
+DFLASH_HYBRID_MODEL_TYPES = DFLASH_VLM_MODEL_TYPES & {"qwen3_5", "qwen3_5_moe"}
 
 
 class KVCacheKind(Enum):

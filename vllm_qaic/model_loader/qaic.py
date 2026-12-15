@@ -50,6 +50,7 @@ from vllm.v1.sample.sampler import Sampler
 
 from vllm_qaic.platform import AIC_HW_VERSION_AI200
 from vllm_qaic.utils.qaic_utils import (
+    DFLASH_HYBRID_MODEL_TYPES,
     DFLASH_MODEL_TYPES,
     DFLASH_VLM_MODEL_TYPES,
     _clean_config,
@@ -2765,7 +2766,7 @@ def _get_qaic_compile_config(
                 cfg.pop("num_speculative_tokens", None)
                 # Image features remain resident while language chunks advance.
                 cfg.pop("vision_size", None)
-            if model_type in {"qwen3_5", "qwen3_5_moe"}:
+            if model_type in DFLASH_HYBRID_MODEL_TYPES:
                 block_size = dflash_cfg["block_size"]
                 if block_size < 2 or block_size & (block_size - 1):
                     raise ValueError(

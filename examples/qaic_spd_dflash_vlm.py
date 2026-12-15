@@ -12,6 +12,7 @@ from PIL import Image
 from transformers import AutoConfig, AutoProcessor
 from vllm import LLM, SamplingParams
 from vllm.multimodal.utils import fetch_image
+from vllm_qaic.utils.qaic_utils import DFLASH_HYBRID_MODEL_TYPES
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -64,7 +65,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     if args.enable_thinking is None:
         args.enable_thinking = (
-            target_config.model_type in {"qwen3_5", "qwen3_5_moe"} and not is_dflash2
+            target_config.model_type in DFLASH_HYBRID_MODEL_TYPES and not is_dflash2
         )
     print(f"Thinking: {args.enable_thinking}")
     block_size = (
@@ -127,7 +128,7 @@ def main(argv: list[str] | None = None) -> None:
     }
     if target_config.model_type == "gemma4":
         target_compile.update(node_precision_info=True, use_onnx_subfunctions=True)
-    if target_config.model_type in {"qwen3_5", "qwen3_5_moe"}:
+    if target_config.model_type in DFLASH_HYBRID_MODEL_TYPES:
         # One target slot does not need continuous-batching cache indexing.
         target_compile["pretrained_extra_args"] = {"continuous_batching": False}
     vision_compile = {
