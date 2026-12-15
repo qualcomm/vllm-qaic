@@ -1109,8 +1109,8 @@ class QaicPlatform(Platform):
         num_heads: int | None = None,
     ) -> str:
         # for eager mode
-        if attn_selector_config.use_mla:
-            raise NotImplementedError("QAic doesn't support MLA attention")
+        # if attn_selector_config.use_mla:
+        #     raise NotImplementedError("QAic doesn't support MLA attention")
         if attn_selector_config.use_sparse:
             raise NotImplementedError("QAic doesn't support sparse attention")
 

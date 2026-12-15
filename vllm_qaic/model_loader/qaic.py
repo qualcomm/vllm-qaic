@@ -26,7 +26,11 @@ from transformers import PretrainedConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm_qaic.logger import init_logger
-from vllm_qaic.utils.qaic_utils import KVCacheKind
+from vllm_qaic.utils.qaic_utils import (
+    KVCacheInfo,
+    KVCacheModelFamily,
+    KVCacheTransformation,
+)
 from vllm.model_executor.layers.pooler.common import ClassifierFn
 from vllm.model_executor.layers.pooler.seqwise import (
     SequencePoolingFn,
@@ -51,7 +55,6 @@ from vllm.v1.sample.sampler import Sampler
 from vllm_qaic.platform import AIC_HW_VERSION_AI200
 from vllm_qaic.utils.qaic_utils import _clean_config, compute_max_decode_tokens
 
-from .m3_kv_layout import attention_cp1_to_cpn, index_cp1_to_cpn
 
 logger = init_logger(__name__)
 
@@ -146,6 +149,23 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         # TODO: Add new variables for turbo
 
         self.config = config
+        self.model_arch_hf = (
+            model_config.architectures or getattr(config, "architectures", None) or []
+        )
+        self.model_layer_types = getattr(config.get_text_config(), "layer_types", None)
+        self.sliding_window = getattr(config.get_text_config(), "sliding_window", None)
+        # These are independent QEff compile controls, not Decode batch/DP size.
+        self.csa_indexer_cp = override_qaic_config.get(
+            "qeff_csa_indexer_cp",
+            getattr(config.get_text_config(), "qeff_csa_indexer_cp", KVCacheInfo.TS),
+        )
+        self.hca_compressed_kv_cp = override_qaic_config.get(
+            "qeff_hca_compressed_kv_cp",
+            getattr(
+                config.get_text_config(), "qeff_hca_compressed_kv_cp", KVCacheInfo.TS
+            ),
+        )
+        self.native_kv_heads = model_config.get_total_num_kv_heads()
         self.vocab_size = config.get_text_config().vocab_size
         # `override_qaic_config["prefill_seq_len"]` defines the prefill chunk length.
         self.prefill_seq_len: int
@@ -175,7 +195,6 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             if sparse_attention_config
             else None
         )
-        self.native_kv_heads = model_config.get_total_num_kv_heads()
         self.decode_bsz = vllm_config.scheduler_config.max_num_seqs
         self.full_batch_size = vllm_config.scheduler_config.max_num_seqs
         self.prefill_bsz = 1
@@ -535,7 +554,14 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             stages=self.stages,
             cluster_id=cluster_id,
             use_async_scheduling=self.use_async_scheduling,
-            model_arch_hf=getattr(self.config, "architectures", None),
+            model_type=self.config.model_type,
+            model_arch_hf=getattr(self, "model_arch_hf", None),
+            model_layer_types=getattr(self, "model_layer_types", None),
+            native_kv_heads=getattr(self, "native_kv_heads", 1),
+            index_block_size=getattr(self, "index_block_size", None),
+            sliding_window=getattr(self, "sliding_window", None),
+            csa_indexer_cp=getattr(self, "csa_indexer_cp", KVCacheInfo.TS),
+            hca_compressed_kv_cp=getattr(self, "hca_compressed_kv_cp", KVCacheInfo.TS),
         )
 
         # ODS QPCs do not expose logits; use a dummy 3D shape for bookkeeping.
@@ -674,17 +700,17 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
     @property
     def kv_cache_info(self) -> list[tuple]:
-        # [(kv_shape, kv_type, kv_size, kv_kind)]
         return self.session.kv_cache_info
 
     @property
     def native_kv_cache_info(self) -> list[tuple]:
+        if self.session.cluster_id == "prefill":
+            return self.kv_cache_info
         native_info = []
-        for kv_shape, kv_type, kv_size, kv_kind in self.kv_cache_info:
-            if kv_kind in (KVCacheKind.FA, KVCacheKind.MSA, KVCacheKind.INDEX):
-                heads = 1 if kv_kind == KVCacheKind.INDEX else self.native_kv_heads
-                kv_shape = (kv_shape[0], heads, self.ctx_len) + tuple(kv_shape[3:])
-            native_info.append((kv_shape, kv_type, kv_size, kv_kind))
+        for kv_shape, kv_type, _, info in self.kv_cache_info:
+            native_shape = info.native_shape(kv_shape)
+            native_size = int(np.prod(native_shape)) * np.dtype(kv_type).itemsize
+            native_info.append((native_shape, kv_type, native_size, info))
         return native_info
 
     def get_io_shape_and_dtype(
@@ -720,66 +746,18 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                     f"got {len(kv_caches[bidx])}"
                 )
                 resharded = False
-                for buff_idx in range(len(kv_caches[bidx])):
+                for buff_idx, (kv_shape, _, _, info) in enumerate(self.kv_cache_info):
                     buf = kv_caches[bidx][buff_idx]
-                    kv_kind = self.kv_cache_info[buff_idx][3]
-                    target_heads = self.kv_cache_info[buff_idx][0][1]
-                    # reshard the CP=1 prefill KV into the
-                    # decode QPC's CP=cp layout (cp derived from the
-                    # head-axis ratio). Only validated for MiniMax M3.
-                    if self.session._is_minimax_m3:
-                        if buf.size == 0 or target_heads == buf.shape[1]:
-                            continue
-                        resharded = True
-                        if kv_kind == KVCacheKind.INDEX:
-                            assert self.index_block_size is not None, (
-                                "index_block_size required for INDEX KV resharding"
-                            )
-                            cp = target_heads // buf.shape[1]
-                            real_len = buf.shape[2]
-                            head_dim = buf.shape[-1]
-                            granularity = cp * self.index_block_size
-                            # CP=1 -> CP=cp reshard requires an exact multiple to
-                            # split evenly across cp decode workers, and into
-                            # whole index_block_size blocks.
-                            padded_len = -(-real_len // granularity) * granularity
-                            if padded_len > real_len:
-                                buf = np.pad(
-                                    buf,
-                                    [
-                                        (0, 0),
-                                        (0, 0),
-                                        (0, padded_len - real_len),
-                                        (0, 0),
-                                    ],
-                                )
-                            kv_caches[bidx][buff_idx] = index_cp1_to_cpn(
-                                buf, cp, self.index_block_size, padded_len, head_dim
-                            )
-                        elif kv_kind in (KVCacheKind.FA, KVCacheKind.MSA):
-                            cp = target_heads // buf.shape[1]
-                            real_len = buf.shape[2]
-                            head_dim = buf.shape[-1]
-                            granularity = cp
-                            # CP=1 -> CP=cp reshard requires an exact multiple to
-                            # split evenly across cp decode workers.
-                            padded_len = -(-real_len // granularity) * granularity
-                            if padded_len > real_len:
-                                buf = np.pad(
-                                    buf,
-                                    [
-                                        (0, 0),
-                                        (0, 0),
-                                        (0, padded_len - real_len),
-                                        (0, 0),
-                                    ],
-                                )
-                            kv_heads = buf.shape[1]
-                            kv_caches[bidx][buff_idx] = attention_cp1_to_cpn(
-                                buf, cp, kv_heads, padded_len // cp, head_dim
-                            )
-                    elif buf.size > 0 and target_heads != buf.shape[1]:
-                        # broadcast MLA buffers across num heads (zero-copy)
+                    target_heads = kv_shape[1]
+                    if info.transformation != KVCacheTransformation.T0:
+                        transformed = info.apply(buf, kv_shape)
+                        resharded = resharded or transformed.shape != buf.shape
+                        kv_caches[bidx][buff_idx] = transformed
+                    elif (
+                        self.session.model_family != KVCacheModelFamily.DEEPSEEK_V4
+                        and buf.size > 0
+                        and target_heads != buf.shape[1]
+                    ):
                         assert buf.shape[1] == 1, (
                             f"MLA KV head expansion expects num_heads=1 in received "
                             f"buffer, got {buf.shape[1]} (shape={buf.shape})"
@@ -791,7 +769,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 # Update kv cache setDataWith
                 slicing_spec_handle = None
                 if resharded:
-                    # build a spec from each buffer's own real post-handoff shape/name
+                    # Rebuild the spec from each buffer's transformed shape.
                     buf_dict = dict(
                         zip(
                             [name for name, _ in self.session.decode_buff_map],
@@ -911,6 +889,9 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
             # create chunk inputs
             chunk_inputs = dict()
             batch_index = batch_indices[index]
+            # Keep the batch index as pipeline metadata even when the QPC does
+            # not expose a batch_index input binding; np_run_pipeline uses it
+            # to slice retained-state outputs for the handoff.
             chunk_inputs["batch_index"] = batch_indices[index : index + 1].reshape(1, 1)
             if lora_ids is not None:
                 chunk_inputs["lora_ids"] = lora_ids
