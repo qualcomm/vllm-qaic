@@ -153,12 +153,10 @@ class QaicDFlashProposer:
             raise ValueError(
                 "DFlash DLM QPC requires rank-4 KV caches with positive capacity."
             )
-        # Standalone QPCs can keep KV internal, with no transfer bindings.
-        capacity = (
-            min(s[2] for s in cache_shapes)
-            if cache_shapes
-            else get_compilation_dims(self.model.qpc_path)[1]
-        )
+        # The ctx_len specialization is the drafting limit. KV binding dim 2 is
+        # not: a sliding-attention layer's binding is a ring buffer of
+        # sliding_window_len slots, and standalone QPCs may have no KV bindings.
+        capacity = get_compilation_dims(self.model.qpc_path)[1]
         if capacity <= 0:
             raise ValueError("DFlash DLM QPC requires positive KV capacity.")
         if capacity < self.max_model_len:
