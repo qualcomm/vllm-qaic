@@ -236,8 +236,11 @@ class QaicDFlashProposer:
         self._dlm_input_ids[:] = self._mask_row
         self._dlm_position_ids[:] = -1
         self._dlm_position_ids_target[:] = -1
-        if self.target_seq_len != self.block_size:
-            self._dlm_target_hidden.fill(0)
+        # _dlm_target_hidden is not cleared: every column not rewritten this
+        # call has position_ids_target == -1, the DLM uses target_hidden only
+        # per token (k/v proj, k_norm, RoPE), and QEfficient drops KV writes at
+        # negative positions (scattered to INT32_MAX), so stale values never
+        # reach the cache that attention reads.
         self._dlm_batch_index[:] = -1
 
     def build_prefill_pending(

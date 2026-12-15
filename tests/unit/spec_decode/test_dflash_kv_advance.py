@@ -495,11 +495,76 @@ def test_wide_decode_clears_padding_and_finished_request_state():
     proposer.propose(batch, [[10, 11]], np.array([2]), features)
     inputs = recorder.input_calls[0]
     assert "finished" not in proposer._req_state
+    # Stale target_hidden columns are not zeroed; they are masked instead.
     assert np.all(inputs["position_ids_target"][0, 2:] == -1)
-    assert np.all(inputs["target_hidden"][0, 4:] == 0)
-    assert np.all(inputs["target_hidden"][1:] == 0)
+    np.testing.assert_array_equal(inputs["target_hidden"][0, :4], features[0])
     assert np.all(inputs["position_ids_target"][1:] == -1)
     assert np.all(inputs["batch_index"][1:] == -1)
+
+
+def test_stale_target_hidden_columns_are_masked_after_prefill():
+    """Review comment 6: _dlm_target_hidden is not zero-filled per call, so a
+    decode step after a full-width prefill leaves prefill features in every
+    column it does not rewrite. Those columns, and every inactive row, must
+    carry position_ids_target == -1 so QEfficient drops their KV writes."""
+    block, width, bsz, hidden = 4, 8, 4, 8
+    proposer = _prep_prefill_proposer(bsz, block)
+    proposer.target_seq_len = width
+    proposer.num_sub_blocks = 8 // width
+    proposer._dlm_position_ids_target = np.full((bsz, width), -1, dtype=np.int64)
+    proposer._dlm_target_hidden = np.zeros((bsz, width, hidden), dtype=np.float32)
+    recorder = _RecordingSession(proposer._dlm_logits_buf, proposer.vocab_size)
+    proposer.model.session = recorder
+
+    prompt_len = 8
+    for slot, req_id in enumerate(("a", "b")):
+        features = np.full((1, 8, hidden), 100.0 + slot, dtype=np.float32)
+        proposer.prefill_step(
+            target_hidden=[features],
+            prefill_positions=np.arange(prompt_len),
+            prefill_cum_sum=np.array([prompt_len]),
+            batch_indices=np.array([slot]),
+            prefill_is_partial=np.array([False]),
+            last_chunk_logits=None,
+            req_id=req_id,
+        )
+    # Prefill wrote full-width rows, so the buffer now holds nonzero features.
+    assert np.all(proposer._dlm_target_hidden[0] != 0)
+
+    # "c" is still prefilling, so row 2 is inactive; row 3 is unused.
+    batch = _FakeInputBatch(["a", "b", "c"], [8, 8, 8], [9, 9, 8])
+    decode_hidden = np.zeros((3, block, hidden), dtype=np.float32)
+    proposer.propose(batch, [[7], [7], []], np.array([0, 1, 2]), decode_hidden)
+    calls_before = recorder.run_count
+
+    decode_hidden = (
+        np.arange(3 * block * hidden, dtype=np.float32).reshape(3, block, hidden) + 1
+    )
+    accepted = {0: [7, 8], 1: [7, 8, 9]}  # accepted_length 1 and 2
+    batch = _FakeInputBatch(["a", "b", "c"], [8, 8, 8], [11, 12, 8])
+    proposer.propose(
+        batch, [accepted[0], accepted[1], []], np.array([0, 1, 2]), decode_hidden
+    )
+    assert recorder.run_count == calls_before + 1
+    inputs = recorder.input_calls[-1]
+    pids_target = inputs["position_ids_target"]
+    assert pids_target.shape == (bsz, width)
+    for row, seq in accepted.items():
+        n_valid = len(seq)
+        np.testing.assert_array_equal(
+            inputs["target_hidden"][row, :block], decode_hidden[row]
+        )
+        assert np.all(pids_target[row, :n_valid] >= 0)
+        # Within the written block, rejected columns are masked; beyond it, the
+        # stale prefill columns are masked too.
+        assert np.all(pids_target[row, n_valid:] == -1)
+    # Prefill runs in row 0, so its tail still holds "b"'s prefill features:
+    # the masking above is what keeps them out of the DLM KV cache.
+    assert np.all(inputs["target_hidden"][0, block:] == 101.0)
+    for row in (2, 3):
+        assert np.all(pids_target[row] == -1)
+        assert np.all(inputs["position_ids"][row] == -1)
+        assert inputs["batch_index"][row, 0] == -1
 
 
 @pytest.mark.parametrize("commit", [False, True])
