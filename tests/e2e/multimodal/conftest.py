@@ -16,8 +16,8 @@ from transformers import AutoConfig, AutoProcessor
 
 from vllm.model_executor.models.internvl import InternVLProcessor
 
-QWEN_IMAGE_HEIGHT = 140
-QWEN_IMAGE_WIDTH = 140
+QWEN_IMAGE_HEIGHT = 354
+QWEN_IMAGE_WIDTH = 536
 # mm_processor_kwargs for Qwen VL models: used both in the vision LLM and QEfficient
 QWEN_PROCESSOR_KWARGS = {"min_pixels": 4 * 28 * 28, "max_pixels": 1280 * 28 * 28}
 INTERNVL_NUM_PATCHES = 7

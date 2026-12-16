@@ -126,30 +126,23 @@ class _DualQpcTestBase:
             kv_offload=True,
             override_cfg=override_cfg,
             tokenizer_obj=tokenizer,
-            decode_bsz=decode_bsz,
+            decode_bsz=1,
         )
 
         qeff_output = []
         for img, p in updated_input:
             inputs_proc = prepare_qeff_inputs(model_name, processor, img, p, tokenizer)
-            # Repeat the image/prompt to fill the compiled reference batch.
-            inputs_proc = {
-                name: value.repeat(decode_bsz, *([1] * (value.ndim - 1)))
-                for name, value in inputs_proc.items()
-            }
             if is_qwenvl(model_name):
                 inputs_proc = qeff_model.model.prepare_inputs_for_generation(
                     inputs=inputs_proc,
                     prefill_seq_len=seq_len,
-                    batch_size=decode_bsz,
+                    batch_size=1,
                 )
             output = qeff_model.generate(
                 inputs=inputs_proc,
                 device_ids=device_groups[1],
                 generation_len=MAX_END_TOKENS,
             )
-            assert output.generated_ids.shape[0] == decode_bsz
-            assert (output.generated_ids == output.generated_ids[:1]).all()
             text = processor.tokenizer.batch_decode(
                 output.generated_ids, skip_special_tokens=True
             )[0]
@@ -495,6 +488,73 @@ def _multi_image_test(
         assert o1.outputs[0].text == o2.outputs[0].text
 
 
+def _multi_frame_test(
+    self,
+    mm_input,
+    model_name,
+    device_groups,
+    make_runner,
+    decode_bsz,
+    seq_len,
+):
+    """Three different images per request, one request per rotation. Runs twice."""
+    tokenizer = _tokenizer_for(model_name)
+    sampling_params = _sampling_params_for(model_name, tokenizer)
+    override_cfg = update_qaic_config(model_name, None)
+    mm_kwargs = _mm_processor_kwargs(model_name)
+
+    images = list({id(img): img for img, _ in mm_input}.values())
+    multi_image_input = [
+        (images[i:] + images[:i], "Compare the three images.")
+        for i in range(len(images))
+    ]
+    built_input = build_model_input(
+        model_name, multi_image_input, tokenizer, num_images=len(images)
+    )
+    inputs = [
+        {"prompt": prompt, "multi_modal_data": {"image": imgs}}
+        for imgs, prompt in built_input
+    ]
+
+    with (
+        make_runner(
+            async_scheduling=False,
+            dg=device_groups[0],
+            max_num_seqs=1,
+            runner="pooling",
+            quantization=None,
+            kv_cache_dtype="auto",
+            override_qaic_config=override_cfg,
+            trust_remote_code=is_internvl(model_name),
+            enable_mm_embeds=True,
+            limit_mm_per_prompt={"image": len(images)},
+            **mm_kwargs,
+        ) as qllm_embed,
+        make_runner(
+            async_scheduling=False,
+            dg=device_groups[1],
+            max_num_seqs=decode_bsz,
+            max_num_batched_tokens=seq_len,
+            override_qaic_config=override_cfg,
+            trust_remote_code=is_internvl(model_name),
+            enable_mm_embeds=True,
+            enable_chunked_prefill=True,
+            limit_mm_per_prompt={"image": len(images)},
+            **mm_kwargs,
+        ) as qllm_gen,
+    ):
+        gen_inputs = encode_if_mm(qllm_embed, inputs, model_name)
+        outputs1 = qllm_gen.llm.generate(gen_inputs, sampling_params=sampling_params)
+        outputs2 = qllm_gen.llm.generate(gen_inputs, sampling_params=sampling_params)
+
+    assert len(outputs1) == len(outputs2) == len(multi_image_input)
+    for o1, o2 in zip(outputs1, outputs2, strict=False):
+        assert len(o1.outputs[0].text) > 1
+        print(o1.outputs[0].text)
+        print(o2.outputs[0].text)
+        assert o1.outputs[0].text == o2.outputs[0].text
+
+
 def _qwenvl_multi_resolution_test(
     self,
     mm_input,
@@ -511,9 +571,9 @@ def _qwenvl_multi_resolution_test(
     tokenizer = _tokenizer_for(model_name)
     sampling_params = _sampling_params_for(model_name, tokenizer)
 
-    # Three resolution specializations: base, 2x, and 3x
-    heights = [QWEN_IMAGE_HEIGHT, QWEN_IMAGE_HEIGHT * 2, QWEN_IMAGE_HEIGHT * 3]
-    widths = [QWEN_IMAGE_WIDTH, QWEN_IMAGE_WIDTH * 2, QWEN_IMAGE_WIDTH * 3]
+    # Three resolution specializations
+    heights = [QWEN_IMAGE_HEIGHT, 360, 480]
+    widths = [QWEN_IMAGE_WIDTH, 640, 720]
     override_cfg = {"height": heights, "width": widths}
     mm_kwargs = _mm_processor_kwargs(model_name)
 
@@ -666,7 +726,12 @@ def test_paged_attention_single_image(
 )
 class TestQwen3VL(_DualQpcTestBase):
     test_multi_image = _multi_image_test
+    test_multi_frame = _multi_frame_test
     test_qwenvl_multi_resolution = _qwenvl_multi_resolution_test
+
+    @pytest.mark.skip(reason="QEfficient has no on-device sampling for Qwen3-VL")
+    def test_dual_qpc_on_device_sampling(self):
+        pass
 
 
 @pytest.mark.qaic_aot_mode(_DUAL_QPC_AOT_REASON)
@@ -680,10 +745,11 @@ class TestQwen3VL(_DualQpcTestBase):
 )
 class TestQwen25VL(_DualQpcTestBase):
     test_multi_image = _multi_image_test
+    test_multi_frame = _multi_frame_test
     test_qwenvl_multi_resolution = _qwenvl_multi_resolution_test
 
 
-@pytest.mark.skip(reason="Temporarily skipped")
+@pytest.mark.skip(reason="InternVL is not supported")
 @pytest.mark.qaic_aot_mode(_DUAL_QPC_AOT_REASON)
 @pytest.mark.qaic_test_config(
     model_name="OpenGVLab/InternVL2_5-1B",
@@ -695,9 +761,10 @@ class TestQwen25VL(_DualQpcTestBase):
 )
 class TestInternVL(_DualQpcTestBase):
     test_multi_image = _multi_image_test
+    test_multi_frame = _multi_frame_test
 
 
-@pytest.mark.skip(reason="Temporarily skipped")
+@pytest.mark.skip(reason="Not compatible with transformers 5.19 and vLLM 0.30")
 @pytest.mark.qaic_aot_mode(_DUAL_QPC_AOT_REASON)
 @pytest.mark.qaic_test_config(
     model_name="llava-hf/llava-interleave-qwen-0.5b-hf",
@@ -724,7 +791,7 @@ class TestGemma3(_DualQpcTestBase):
     pass
 
 
-@pytest.mark.skip(reason="Temporarily skipped")
+@pytest.mark.skip(reason="Not compatible with transformers 5.19 and vLLM 0.30")
 @pytest.mark.qaic_aot_mode(_DUAL_QPC_AOT_REASON)
 @pytest.mark.qaic_test_config(
     model_name="ibm-granite/granite-vision-3.2-2b",

@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD-3-Clause-Clear
 # ------------------------------------------------------------------
 set -e
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 echo "---------Multimodal Test Suite-------------------"
 
