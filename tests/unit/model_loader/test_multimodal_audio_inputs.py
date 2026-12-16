@@ -50,12 +50,49 @@ def test_audio_bindings_select_decode_defaults(model_type, with_lengths):
     features = model.decode_batch_inputs["input_features"]
     assert features.shape == (1, 8, 1)
     assert features.dtype == np.float16
-    np.testing.assert_array_equal(features, np.zeros((1, 8, 1)))
-    assert ("feature_lengths" in model.decode_batch_inputs) == with_lengths
-    if with_lengths:
+    if model_type != "whisper":
+        np.testing.assert_array_equal(features, np.zeros((1, 8, 1)))
+    has_decode_lengths = with_lengths and model_type != "whisper"
+    assert ("feature_lengths" in model.decode_batch_inputs) == has_decode_lengths
+    if has_decode_lengths:
         lengths = model.decode_batch_inputs["feature_lengths"]
         assert lengths.dtype == np.int64
         np.testing.assert_array_equal(lengths, [1])
+
+
+def test_whisper_keeps_original_empty_decode_allocation(monkeypatch):
+    allocated = np.full((1, 8, 1), 3, dtype=np.float16)
+    calls = []
+
+    def empty(shape, dtype):
+        calls.append((shape, np.dtype(dtype)))
+        return allocated
+
+    monkeypatch.setattr(np, "empty", empty)
+    model = make_audio_model("whisper", with_lengths=False, dtype=np.float16)
+    assert calls == [([1, 8, 1], np.dtype(np.float16))]
+    assert model.default_mm_kwargs == {"input_features": allocated}
+    assert model.decode_batch_inputs["input_features"] is allocated
+
+
+def test_lengthless_audio_keeps_original_reshape_before_conversion():
+    model = make_audio_model("whisper", with_lengths=False, dtype=np.float16)
+    features = torch.arange(256, dtype=torch.float32).reshape(8, 32)
+    conversions = []
+    original_to_np = model._to_np
+
+    def to_np(value, dtype=None, binding_name=None):
+        conversions.append((type(value), tuple(value.shape), binding_name))
+        return original_to_np(value, dtype, binding_name)
+
+    model._to_np = to_np
+    inputs, _ = QaicMultiModal.parse_and_validate_multimodal_raw_input(
+        model, input_features=features
+    )
+    assert conversions == [(torch.Tensor, (1, 8, 32), "input_features")]
+    np.testing.assert_array_equal(
+        inputs["input_features"], features.numpy().reshape(1, 8, 32).astype(np.float16)
+    )
 
 
 @pytest.mark.parametrize("model_type", ["whisper", "cohere_asr", "other_audio"])
@@ -147,8 +184,8 @@ def test_audio_without_length_binding_rejects_short_features(model_type, batched
     features = torch.ones(8, 8)
     if batched:
         features = features.unsqueeze(0)
-    # Extra processor metadata cannot authorize padding absent a QPC binding.
-    with pytest.raises(ValueError):
+    # Preserve main's Torch reshape error, without adding late validation.
+    with pytest.raises(RuntimeError, match="shape"):
         QaicMultiModal.parse_and_validate_multimodal_raw_input(
             model, input_features=features, length=torch.tensor([7])
         )
@@ -179,13 +216,13 @@ def test_audio_feature_capacity_follows_qpc_binding(
     )
     kwargs = {"length": torch.tensor([100])} if with_lengths else {}
     if width_case == "overflow":
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError if with_lengths else RuntimeError):
             QaicMultiModal.parse_and_validate_multimodal_raw_input(
                 model, input_features=features, **kwargs
             )
         return
     if width_case == "short" and not with_lengths:
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError, match="shape"):
             QaicMultiModal.parse_and_validate_multimodal_raw_input(
                 model, input_features=features, **kwargs
             )
@@ -238,7 +275,7 @@ def test_native_whisper_waveform_padding_is_preserved():
 def test_audio_overflow_is_rejected_without_truncation(with_lengths):
     model = make_audio_model("other_audio", with_lengths)
     kwargs = {"length": torch.tensor([33])} if with_lengths else {}
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError if with_lengths else RuntimeError):
         QaicMultiModal.parse_and_validate_multimodal_raw_input(
             model, input_features=torch.zeros(8, 33), **kwargs
         )
@@ -268,7 +305,7 @@ def test_audio_padding_preserves_bf16_numerical_values_before_session_packing():
 def test_audio_shape_is_not_reinterpreted_to_match_binding(shape, with_lengths):
     model = make_audio_model("other_audio", with_lengths)
     kwargs = {"length": torch.tensor([7])} if with_lengths else {}
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError if with_lengths else RuntimeError):
         QaicMultiModal.parse_and_validate_multimodal_raw_input(
             model, input_features=torch.zeros(shape), **kwargs
         )

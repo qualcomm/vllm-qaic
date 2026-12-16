@@ -2330,8 +2330,8 @@ class QaicModelRunnerAoT(GPUModelRunner):
         if self.model.is_vision_encoder:
             return
 
-        is_encoder_decoder = self.model_config.is_encoder_decoder
-        if is_encoder_decoder:
+        is_cohere_asr = self.model.config.model_type == "cohere_asr"
+        if is_cohere_asr:
             decoder_start_token_id = self.model.config.decoder_start_token_id
             if decoder_start_token_id is None:
                 decoder_start_token_id = self.model.config.bos_token_id
@@ -2344,7 +2344,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
             decode_positions = np.zeros((4, decode_num_tokens), dtype=np.int64)
         else:
             decode_positions = np.array([0] * decode_num_tokens, dtype=np.int64)
-        if is_encoder_decoder:
+        if is_cohere_asr:
             decode_input_ids.fill(decoder_start_token_id)
             decode_positions.fill(self.model.prefill_seq_len)
         decode_block_ids = np.arange(decode_bsz, dtype=np.int64)
@@ -2384,13 +2384,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
             block_table=decode_block_table,
             slot_id=decode_slot_ids,
         )
-        if not is_encoder_decoder:
+        if not is_cohere_asr:
             self.model(**decode_inputs)
 
         # Prefill
         prefill_bsz = self.model.prefill_bsz
         prefill_seq_len = self.model.prefill_seq_len
-        if is_encoder_decoder:
+        if is_cohere_asr:
             prefill_input_ids = np.full(
                 prefill_bsz * prefill_seq_len, decoder_start_token_id, dtype=np.int64
             )
@@ -2421,7 +2421,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
         mm_kwargs_list = None
         if self.model.is_multimodal_model and self.model.default_mm_kwargs:
             prefill_mm_kwargs = self.model.default_mm_kwargs
-            if is_encoder_decoder and "input_features" in self.model.mm_input_info:
+            if is_cohere_asr and "input_features" in self.model.mm_input_info:
                 # Encoder prefill needs its full binding, not the one-frame
                 # decode default. Preserve any valid-length input unchanged.
                 shape, dtype = self.model.mm_input_info["input_features"]
@@ -2452,9 +2452,9 @@ class QaicModelRunnerAoT(GPUModelRunner):
         if self.use_async_scheduling:
             self.complete_all_inf(
                 pending_prefill_exec_queue,
-                0 if is_encoder_decoder else decode_bsz,
+                0 if is_cohere_asr else decode_bsz,
             )
-        if is_encoder_decoder:
+        if is_cohere_asr:
             # Populate retained encoder state before cached decode reads it.
             self.model(**decode_inputs)
             if self.use_async_scheduling:

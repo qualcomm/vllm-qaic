@@ -5,10 +5,12 @@
 """Processor interface and model-registration regressions, without QPC execution."""
 
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import regex as re
 import torch
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -58,6 +60,7 @@ def processing_info(tmp_path, tokenizer, native_extractor):
         hf_config=PretrainedConfig(
             max_audio_clip_s=35.0,
             encoder={"subsampling_factor": 8},
+            encoder_config=PretrainedConfig(max_position_embeddings=5000),
             preprocessor={"dither": 1e-5},
         ),
         get_multimodal_config=lambda: mm_config,
@@ -190,7 +193,99 @@ def test_cohere_loader_preserves_model_and_revision(processing_info, monkeypatch
 
 def test_cohere_real_processor_constructor_rejects_non_extractor(tokenizer):
     with pytest.raises(TypeError):
-        processors.QaicCohereASRProcessor(object(), tokenizer)
+        processors.QaicCohereASRProcessor(object(), tokenizer, max_feature_frames=3504)
+
+
+@pytest.mark.parametrize("feature_capacity", [256, 512, 2048])
+@pytest.mark.parametrize("return_tensors", ["pt", "np"])
+def test_cohere_processor_rejects_overflow_before_worker_execution(
+    processing_info, feature_capacity, return_tensors
+):
+    config = processing_info.ctx.model_config
+    config.hf_config.max_source_positions = feature_capacity // 8
+    processor = processing_info.get_hf_processor()
+    shared_processor = make_shared_processor(processing_info)
+    assert processor.max_feature_frames == feature_capacity
+    extractor = processor.feature_extractor
+    exact = waveform(
+        (feature_capacity - 1) * extractor.hop_length, extractor.sampling_rate
+    )
+    output = shared_processor._apply_hf_processor_main(
+        BoundaryItems(audio=AudioBoundaryItems(audio=exact)),
+        {"return_tensors": return_tensors},
+    )
+    assert output.input_features.shape == (1, 128, feature_capacity)
+    overflow = waveform(
+        feature_capacity * extractor.hop_length, extractor.sampling_rate
+    )
+    with pytest.raises(
+        ValueError, match=f"Audio has {feature_capacity + 1} feature frames"
+    ) as error:
+        shared_processor._apply_hf_processor_main(
+            BoundaryItems(audio=AudioBoundaryItems(audio=overflow)),
+            {"return_tensors": return_tensors},
+        )
+    assert f"supports at most {feature_capacity}" in str(error.value)
+    assert "Split audio" in str(error.value)
+    assert "larger encoder context" in str(error.value)
+
+
+def test_cohere_processor_uses_startup_qpc_capacity_not_request_override(
+    processing_info,
+):
+    config = processing_info.ctx.model_config
+    config.hf_config.max_source_positions = 438
+    config.get_multimodal_config().mm_processor_kwargs = {
+        "_qaic_max_feature_frames": 256
+    }
+    processor = processing_info.get_hf_processor()
+    assert processor.max_feature_frames == 256
+    extractor = processor.feature_extractor
+    audio = waveform(256 * extractor.hop_length, extractor.sampling_rate)
+    with pytest.raises(ValueError, match="supports at most 256"):
+        make_shared_processor(processing_info)._apply_hf_processor_main(
+            BoundaryItems(audio=AudioBoundaryItems(audio=audio)),
+            {"_qaic_max_feature_frames": 4096},
+        )
+    assert processor.max_feature_frames == 256
+
+
+@pytest.mark.parametrize("feature_capacity", [256, 512, 3504, 4096])
+def test_cohere_upstream_dummy_audio_fits_qpc_without_changing_native_chunking(
+    processing_info, feature_capacity
+):
+    config = processing_info.ctx.model_config
+    config.get_multimodal_config().mm_processor_kwargs = {
+        "_qaic_max_feature_frames": feature_capacity
+    }
+    processor = processing_info.get_hf_processor()
+    extractor = processor.feature_extractor
+    assert extractor.max_audio_clip_s == config.hf_config.max_audio_clip_s == 35.0
+    dummy = processors.QaicCohereASRDummyInputsBuilder(processing_info)
+    data = dummy.get_dummy_mm_data(1, {"audio": 1}, {})
+    output = processor(audio=data["audio"], sampling_rate=16000, return_tensors="pt")
+    assert output.input_features.shape[-1] <= feature_capacity
+    assert extractor.max_duration <= 35.0
+    assert extractor.max_audio_clip_s == 35.0
+
+
+def test_cohere_serving_example_matches_encoder_subsampling():
+    document = (
+        Path(__file__).parents[3] / "docs/docs/user_guide/features/encoder_decoder.md"
+    )
+    section = document.read_text().split("## Cohere ASR", 1)[1]
+    source_positions = re.search(r'max_source_positions":(\d+)', section)
+    scheduling_budget = re.search(r"--max-num-batched-tokens (\d+)", section)
+    assert source_positions is not None and scheduling_budget is not None
+    positions = int(source_positions.group(1))
+    frames = int(scheduling_budget.group(1))
+    config = PretrainedConfig(
+        encoder={"subsampling_factor": 8}, max_source_positions=positions
+    )
+    assert processors._get_cohere_asr_feature_capacity(config) == frames == 3504
+    assert "3504 = 8 * 438" in section
+    assert "max_source_positions=512" in section
+    assert "--max-num-batched-tokens 4096" in section
 
 
 def test_cohere_feature_accessor_rejects_other_model_extractor(processing_info):
@@ -226,8 +321,8 @@ class BoundaryItems(dict):
 
 
 def make_shared_processor(processing_info):
-    dummy = processors.CohereASRDummyInputsBuilder(processing_info)
-    return processors.CohereASRMultiModalProcessor(processing_info, dummy)
+    dummy = processors.QaicCohereASRDummyInputsBuilder(processing_info)
+    return processors.QaicCohereASRMultiModalProcessor(processing_info, dummy)
 
 
 def test_cohere_inherited_processing_preserves_native_audio(processing_info):
@@ -355,9 +450,9 @@ def test_cohere_native_multichunk_audio_is_rejected(processing_info):
     [
         (
             "cohere_asr",
-            "CohereASRMultiModalProcessor",
+            "QaicCohereASRMultiModalProcessor",
             "QaicCohereASRProcessingInfo",
-            "CohereASRDummyInputsBuilder",
+            "QaicCohereASRDummyInputsBuilder",
             "CohereAsrForConditionalGeneration",
         ),
         (

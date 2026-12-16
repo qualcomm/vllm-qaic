@@ -80,6 +80,16 @@ vllm serve CohereLabs/cohere-transcribe-03-2026 \
   --additional-config '{"device_group":[0],"override_qaic_config":{"num_cores":8,"task":"transcription"}}'
 ```
 
+`438` is the encoder context length after subsampling. Cohere's encoder
+subsamples the input by a factor of `8`, so this QPC has an encoder input width
+of `3504 = 8 * 438` feature frames. The example also uses `3504` as the scheduler
+budget in `--max-num-batched-tokens`.
+
+Change both values together when choosing a different encoder context. For
+example, use `max_source_positions=512` with `--max-num-batched-tokens 4096`
+(`8 * 512`) and compile a new QPC, or supply a QPC compiled for that context.
+Changing these settings does not change the processor's native audio chunking.
+
 Transcribe an audio file with the included client:
 
 ```bash
@@ -97,8 +107,8 @@ language-specific decoder prefix; callers should not construct model prompts.
 |-----------|-------|-------------|
 | `max_num_seqs` | `1` | Maximum number of concurrent transcriptions |
 | `max_model_len` | `512` | Maximum decoder sequence length in tokens |
-| `max_num_batched_tokens` | `3504` | Maximum scheduling token budget per iteration |
-| `hf_overrides` | `{"max_source_positions": 438}` | Override the maximum number of subsampled encoder positions |
+| `max_num_batched_tokens` | `3504` | Scheduling budget matching `8 * 438` encoder input feature frames in this example |
+| `hf_overrides` | `{"max_source_positions": 438}` | Encoder positions after 8x subsampling; determines the compiled encoder context |
 | `limit_mm_per_prompt` | `{"audio": 1}` | One audio input per transcription request |
 | `num_cores` | `8` | Number of AI 100 cores used for compilation |
 
@@ -106,3 +116,9 @@ language-specific decoder prefix; callers should not construct model prompts.
     - AOT mode only
     - Batch size 1 only
     - Continuous batching is not supported
+
+Audio features that exceed the QPC's encoder input width are rejected during
+processor preparation, before worker execution. Split the audio into shorter
+requests or use a QPC compiled with a larger encoder context. For an existing
+QPC, the limit is read from its input descriptor rather than inferred from the
+scheduling budget.

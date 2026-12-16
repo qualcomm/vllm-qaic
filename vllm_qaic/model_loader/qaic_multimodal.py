@@ -153,7 +153,17 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         if self.dflash_hybrid:
             self._load_multimodal_dflash_hybrid(self.max_decode_tokens)
 
-        if "input_features" in self.mm_input_info:
+        if self.config.model_type == "whisper":
+            self.default_mm_kwargs = {}
+            for k, v in self.mm_input_info.items():
+                if k == "input_features":
+                    _shape = v[0].copy()
+                    _shape[-1] = 1  # Feature vector during decode is 1
+                    self.default_mm_kwargs["input_features"] = np.empty(
+                        _shape, dtype=v[1]
+                    )
+            self.decode_batch_inputs.update(self.default_mm_kwargs)
+        elif "input_features" in self.mm_input_info:
             input_features_shape, input_features_dtype = self.mm_input_info[
                 "input_features"
             ]
@@ -554,18 +564,23 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             )
         elif "input_features" in kwargs:
             assert isinstance(kwargs["input_features"], torch.Tensor)
-            target_features_shape, target_features_dtype = self.mm_input_info[
-                "input_features"
-            ]
-            input_features = cast(
-                np.ndarray,
-                self._to_np(
-                    kwargs["input_features"],
-                    target_features_dtype,
-                    binding_name="input_features",
-                ),
-            )
-            if "feature_lengths" in self.mm_input_info:
+            if "feature_lengths" not in self.mm_input_info:
+                input_features_shape = self.mm_input_info["input_features"][0]
+                kwargs["input_features"] = kwargs["input_features"].reshape(
+                    input_features_shape
+                )
+            else:
+                target_features_shape, target_features_dtype = self.mm_input_info[
+                    "input_features"
+                ]
+                input_features = cast(
+                    np.ndarray,
+                    self._to_np(
+                        kwargs["input_features"],
+                        target_features_dtype,
+                        binding_name="input_features",
+                    ),
+                )
                 target_lengths_shape, target_lengths_dtype = self.mm_input_info[
                     "feature_lengths"
                 ]
@@ -581,7 +596,7 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
                     target_features_shape[-1] - input_features.shape[-1],
                 )
                 input_features = np.pad(input_features, padding)
-            kwargs["input_features"] = input_features.reshape(target_features_shape)
+                kwargs["input_features"] = input_features.reshape(target_features_shape)
         # Gemma4: vLLM processor outputs position IDs as "pixel_position_ids"
         # but the QPC binding is named "image_position_ids". Rename before filtering.
         if "pixel_position_ids" in kwargs:

@@ -84,7 +84,7 @@ class WarmupModel:
 
 
 def make_runner(
-    model_type="other_audio",
+    model_type="cohere_asr",
     is_encoder_decoder=True,
     with_lengths=True,
     dtype=np.float32,
@@ -123,33 +123,34 @@ def make_runner(
     return runner
 
 
-def test_shared_dummy_run_has_no_cohere_dispatch_or_helper():
+def test_cohere_warmup_stays_in_shared_dummy_run():
     assert not hasattr(QaicModelRunnerAoT, "_qaic_dummy_run_cohere_asr")
     tree = ast.parse(
         textwrap.dedent(inspect.getsource(QaicModelRunnerAoT._qaic_dummy_run))
     )
     assert not any(
-        isinstance(node, ast.Constant) and node.value == "cohere_asr"
+        isinstance(node, ast.Attribute) and node.attr == "is_encoder_decoder"
+        for node in ast.walk(tree)
+    )
+    assert any(
+        isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Attribute)
+        and node.left.attr == "model_type"
+        and any(
+            isinstance(value, ast.Constant) and value.value == "cohere_asr"
+            for value in node.comparators
+        )
         for node in ast.walk(tree)
     )
 
 
-@pytest.mark.parametrize(
-    "model_type,with_lengths",
-    [
-        ("cohere_asr", True),
-        ("whisper", False),
-        ("other_audio", True),
-        ("other_audio", False),
-    ],
-)
+@pytest.mark.parametrize("with_lengths", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float16])
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_encoder_decoder_uses_full_prefill_then_cached_decode(
-    model_type, with_lengths, dtype, async_scheduling
+def test_cohere_uses_full_prefill_then_cached_decode(
+    with_lengths, dtype, async_scheduling
 ):
     runner = make_runner(
-        model_type=model_type,
         with_lengths=with_lengths,
         dtype=dtype,
         async_scheduling=async_scheduling,
@@ -188,13 +189,42 @@ def test_encoder_decoder_uses_full_prefill_then_cached_decode(
         np.testing.assert_array_equal(defaults["feature_lengths"], [7])
 
 
-def test_encoder_decoder_uses_bos_when_decoder_start_is_unspecified():
+def test_cohere_uses_bos_when_decoder_start_is_unspecified():
     runner = make_runner()
     runner.model.config.decoder_start_token_id = None
     QaicModelRunnerAoT._qaic_dummy_run(runner)
     prefill, decode = runner.model.calls
     np.testing.assert_array_equal(prefill[1]["input_ids"], [3])
     np.testing.assert_array_equal(decode[1]["input_ids"], [3, 3, 3, 3])
+
+
+@pytest.mark.parametrize("model_type", ["whisper", "other_audio"])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_non_cohere_audio_keeps_main_dummy_run_path(model_type, async_scheduling):
+    runner = make_runner(
+        model_type=model_type,
+        async_scheduling=async_scheduling,
+    )
+    # Non-Cohere models must not need Cohere's decoder-start/config/bindings.
+    del runner.model.config.decoder_start_token_id
+    del runner.model.config.bos_token_id
+    del runner.model.mm_input_info
+    QaicModelRunnerAoT._qaic_dummy_run(runner)
+    assert [phase for phase, _ in runner.model.calls] == (
+        ["decode", "prefill", "complete_prefill", "complete_decode"]
+        if async_scheduling
+        else ["decode", "prefill"]
+    )
+    calls = {
+        phase: kwargs
+        for phase, kwargs in runner.model.calls
+        if phase in ("prefill", "decode")
+    }
+    np.testing.assert_array_equal(calls["decode"]["input_ids"], 0)
+    np.testing.assert_array_equal(calls["decode"]["positions"], 0)
+    np.testing.assert_array_equal(calls["prefill"]["input_ids"], [20])
+    for kwargs in calls.values():
+        assert kwargs["mm_kwargs_list"][0] is runner.model.default_mm_kwargs
 
 
 @pytest.mark.parametrize("is_encoder_decoder", [False, True])
@@ -217,15 +247,9 @@ def test_shared_dummy_run_preserves_sampling_and_non_audio_inputs(
         paged=paged,
     )
     QaicModelRunnerAoT._qaic_dummy_run(runner)
-    expected_phases = (
-        ["prefill", "decode"] if is_encoder_decoder else ["decode", "prefill"]
-    )
+    expected_phases = ["decode", "prefill"]
     if async_scheduling:
-        expected_phases = (
-            ["prefill", "complete_prefill", "decode", "complete_decode"]
-            if is_encoder_decoder
-            else ["decode", "prefill", "complete_prefill", "complete_decode"]
-        )
+        expected_phases = ["decode", "prefill", "complete_prefill", "complete_decode"]
         assert runner.model.pending_prefill.empty()
     assert [phase for phase, _ in runner.model.calls] == expected_phases
     calls = {
@@ -234,10 +258,12 @@ def test_shared_dummy_run_preserves_sampling_and_non_audio_inputs(
         if phase in ("prefill", "decode")
     }
     decode, prefill = calls["decode"], calls["prefill"]
-    if not is_encoder_decoder:
-        np.testing.assert_array_equal(prefill["input_ids"], [20, 21, 22, 23])
-        np.testing.assert_array_equal(decode["input_ids"], [0, 0, 0, 0])
-        np.testing.assert_array_equal(decode["positions"], 0)
+    np.testing.assert_array_equal(
+        prefill["input_ids"],
+        runner.input_batch.token_ids_cpu[:, : runner.model.prefill_seq_len].flatten(),
+    )
+    np.testing.assert_array_equal(decode["input_ids"], [0, 0, 0, 0])
+    np.testing.assert_array_equal(decode["positions"], 0)
     expected_prefill_positions = np.arange(runner.model.prefill_seq_len)
     if uses_mrope:
         assert prefill["positions"].shape == (4, 1, runner.model.prefill_seq_len)
