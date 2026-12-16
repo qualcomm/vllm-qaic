@@ -39,6 +39,19 @@ from vllm import SamplingParams
 _MIN_MEAN_ACCEPTED_PER_DRAFT = 1.0
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _spawn_engine_core():
+    """Each row builds several LLMs in one process, and between them the
+    frontend runs torch CPU ops (the Qwen image processor), which start its
+    OpenMP pool. A forked EngineCore inherits that pool's state without its
+    threads and deadlocks in its first parallel op (`CpuGpuBuffer`'s
+    `torch.zeros`), so spawn it instead. Spawning also keeps the frontend's
+    QAIC handle out of the EngineCore, as in test_qaic_dflash.py."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+        yield
+
+
 def _row(target, draft, max_num_seqs=1):
     # bs=1 rows keep their pre-existing test IDs.
     suffix = "" if max_num_seqs == 1 else f"-bs{max_num_seqs}"
