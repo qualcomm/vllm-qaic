@@ -887,16 +887,27 @@ class QaicPlatform(Platform):
                 # budget.  Setting max_num_batched_tokens to this value simultaneously
                 # gives the scheduler the correct per-step budget AND sizes the buffers
                 # large enough to never overflow after decode expansion.
-                max_num_batched_tokens = scheduler_config.max_num_seqs * (
+                __max_prefill_seq_len = (
                     max(__prefill_seq_len)
                     if isinstance(__prefill_seq_len, (list, tuple))
                     else __prefill_seq_len
+                )
+                max_num_batched_tokens = (
+                    scheduler_config.max_num_seqs * __max_prefill_seq_len
                 )
                 if is_dflash:
                     max_num_batched_tokens += (
                         spec_config.max_num_new_slots_for_drafting
                         * scheduler_config.max_num_seqs
                     )
+                    # The drafting slots widen the batch budget; keep each
+                    # request's prefill chunk within one device call. vLLM
+                    # rejects thresholds above max_model_len.
+                    __max_chunk = min(__max_prefill_seq_len, model_config.max_model_len)
+                    if not (
+                        0 < scheduler_config.long_prefill_token_threshold <= __max_chunk
+                    ):
+                        scheduler_config.long_prefill_token_threshold = __max_chunk
                 # Include drafting slots in the cap, not in the previous budget.
                 scheduler_config.max_num_batched_tokens = min(
                     max_num_batched_tokens,

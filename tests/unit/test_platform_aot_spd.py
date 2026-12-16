@@ -80,6 +80,7 @@ def _multimodal_spd_config(method, model_type, async_scheduling):
             enable_chunked_prefill=True,
             max_num_batched_tokens=8192,
             max_num_scheduled_tokens=None,
+            long_prefill_token_threshold=0,
         ),
         model_config=SimpleNamespace(
             is_multimodal_model=True,
@@ -135,3 +136,31 @@ def test_multimodal_dflash_async_scheduling_is_auto_disabled(
     QaicPlatform.check_and_update_config(config)
     assert config.scheduler_config.async_scheduling is False
     assert len(aot_platform) == int(async_scheduling)
+
+
+@pytest.mark.parametrize("max_num_seqs", [1, 2])
+@pytest.mark.parametrize("method", ["dflash", "ngram", None])
+@pytest.mark.parametrize("threshold", [0, 64, 4096])
+def test_dflash_prefill_chunks_are_capped_at_prefill_seq_len(
+    aot_platform, method, max_num_seqs, threshold
+):
+    # DFlash reserves K draft slots per request on top of the prefill chunk;
+    # the extra budget must not let one request exceed a prefill_seq_len chunk.
+    model_type = "qwen3_vl" if method == "dflash" else "llama"
+    config = _multimodal_spd_config(method, model_type, async_scheduling=False)
+    if method == "dflash":
+        config.speculative_config.max_num_new_slots_for_drafting = 15
+    else:
+        config.model_config.is_multimodal_model = False
+    if method is None:
+        config.speculative_config = None
+    config.scheduler_config.max_num_seqs = max_num_seqs
+    config.scheduler_config.long_prefill_token_threshold = threshold
+    QaicPlatform.check_and_update_config(config)
+    scheduler = config.scheduler_config
+    if method == "dflash":
+        assert scheduler.max_num_batched_tokens == max_num_seqs * (128 + 15)
+        assert scheduler.long_prefill_token_threshold == min(threshold or 128, 128)
+    else:
+        assert scheduler.max_num_batched_tokens == max_num_seqs * 128
+        assert scheduler.long_prefill_token_threshold == threshold
