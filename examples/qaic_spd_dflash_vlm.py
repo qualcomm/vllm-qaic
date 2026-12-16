@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> None:
     sampling_params = SamplingParams(temperature=0.0, max_tokens=200)
 
     # QPC parameters. Missing QPCs are exported and compiled automatically.
+    max_num_seqs = 1
     ctx_len = 4096
     seq_len = 128
     image_size = 448
@@ -104,9 +105,8 @@ def main(argv: list[str] | None = None) -> None:
 
     common = dict(
         model=tlm_repo,
-        max_num_seqs=1,
+        max_num_seqs=max_num_seqs,
         max_model_len=ctx_len,
-        long_prefill_token_threshold=seq_len,
         async_scheduling=False,
         enable_prefix_caching=False,
         mm_processor_kwargs=processor_kwargs,
@@ -173,6 +173,9 @@ def main(argv: list[str] | None = None) -> None:
             kv_cache_dtype="auto",
             enable_mm_embeds=True,
             disable_log_stats=False,
+            # DFlash reserves K draft slots per request on top of the prefill
+            # chunk; QAIC caps each request's chunk at prefill_seq_len.
+            max_num_batched_tokens=max_num_seqs * (seq_len + block_size - 1),
             additional_config={
                 "override_qaic_config": target_compile,
                 "draft_override_qaic_config": draft_compile,

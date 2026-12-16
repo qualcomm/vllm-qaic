@@ -129,6 +129,10 @@ def test_simple_vlm_example(
     ]
     assert target_config["max_num_seqs"] == 1
     assert target_config["speculative_config"]["num_speculative_tokens"] == 15
+    # One prefill chunk plus K drafting slots per request.
+    assert target_config["max_num_batched_tokens"] == 1 * (128 + 15)
+    for llm_config in (vision_config, target_config):
+        assert "long_prefill_token_threshold" not in llm_config
     assert processor.apply_chat_template.call_args.kwargs["enable_thinking"] is (
         model_type in {"qwen3_5", "qwen3_5_moe"} and not dflash2
         if thinking is None
