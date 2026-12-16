@@ -77,9 +77,7 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         self.mm_input_info: dict[str, tuple[list[int], np.dtype]] = {}
         self.mm_output_info: dict[str, tuple[list[int], np.dtype]] = {}
         self.is_dflash_vlm = self.is_dflash_target
-        self.dflash_hybrid = (
-            self.is_dflash_vlm and self.config.model_type in DFLASH_HYBRID_MODEL_TYPES
-        )
+        self.dflash_hybrid = self._is_dflash_hybrid()
         self._dflash_decode_slots: np.ndarray | None = None
 
         if self.uses_mrope:
@@ -95,6 +93,19 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             "qwen3_5",
             "qwen3_5_moe",
         )
+
+    def _is_dflash_hybrid(self) -> bool:
+        """Return whether Qwen3.5 DFlash accepted-prefix replay is enabled."""
+        model_type = self.config.model_type
+        if not (self.is_dflash_vlm and model_type in DFLASH_HYBRID_MODEL_TYPES):
+            return False
+        # Prefix replay buffers use the (4, batch, seq) M-RoPE position layout.
+        if not self.uses_mrope:
+            raise ValueError(
+                f"{model_type} DFlash requires an M-RoPE checkpoint "
+                "(text_config rope_parameters.mrope_section)."
+            )
+        return True
 
     def _load_multimodal(self) -> None:
         mm_input_names = [

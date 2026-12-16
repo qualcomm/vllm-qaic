@@ -322,6 +322,20 @@ def test_vlm_requires_both_language_specializations(
 
 
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3_vl", "gemma4"])
+@pytest.mark.parametrize("uses_mrope", [False, True])
+def test_hybrid_requires_mrope(model_type, uses_mrope):
+    model = _vlm_model(model_type)
+    model.uses_mrope = uses_mrope
+    hybrid = model_type in {"qwen3_5", "qwen3_5_moe"}
+    if hybrid and not uses_mrope:
+        # Hybrid prefix replay buffers use the 4-row M-RoPE position layout.
+        with pytest.raises(ValueError, match=f"{model_type}.*M-RoPE"):
+            QaicMultiModal._is_dflash_hybrid(model)
+    else:
+        assert QaicMultiModal._is_dflash_hybrid(model) is hybrid
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen3_vl", "gemma4"])
 def test_vlm_batched_target_requires_cache_slot_input(model_type):
     model = _vlm_model(model_type, batch_size=2)
     model.session.input_names.remove("batch_index")
