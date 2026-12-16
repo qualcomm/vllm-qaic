@@ -20,8 +20,6 @@ trap 'rm -rf "$SCRIPT_DIR/scheduler_output"' EXIT
 cd "$SCRIPT_DIR/.." || exit
 
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
-export TMPDIR="$PWD/tmp"
-mkdir -p "$TMPDIR"
 
 HOST="localhost"
 TIMEOUT="1800"
