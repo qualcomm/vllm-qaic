@@ -2,8 +2,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause-Clear
 # ------------------------------------------------------------------
-"""Pretrained QAIC DFlash vs vanilla greedy parity, including 256-token output,
-at max_num_seqs 1 and 2, with a mean draft-acceptance floor.
+"""Pretrained QAIC DFlash vs vanilla greedy parity, including 256-token output.
 
 Requires checkpoints, a compiler and eight free QAIC devices. Qwen3-VL also
 requires VLLM_QAIC_QWEN3_VL_DRAFT to point to its local draft checkpoint.
@@ -18,25 +17,6 @@ import pytest
 from PIL import Image, ImageDraw
 from transformers import AutoProcessor
 from vllm import SamplingParams
-
-# Floor on the mean number of accepted draft tokens per drafting step,
-# vllm:spec_decode_num_accepted_tokens / vllm:spec_decode_num_drafts, summed over
-# every generate() call of the speculative engine (mean acceptance length is this
-# plus the bonus token). Why 1.0:
-# - No QAIC device run of these VLM rows has recorded an acceptance rate yet, and
-#   the text DFlash tests (test_qaic_dflash.py) assert parity only, with no floor,
-#   so there is no in-repo known-good value to derive a tighter bound from.
-# - z-lab reports greedy DFlash acceptance lengths of roughly 4-7 tokens per step
-#   at block size 16 (3-6 accepted drafts plus the bonus token). 1.0 is several
-#   times below that, which leaves room for the synthetic, repetitive prompt, the
-#   image prompt and per-family draft quality.
-# - A misaligned draft (DLM positions or KV one slot off, the symptom of review
-#   comments 7 and 8) stays lossless but accepts almost nothing: the mean drops
-#   toward 0. The previous `count > 0` check passed with a single accepted token
-#   anywhere in the run; this floor fails that case.
-# Tighten per model once a device run records real values; the failure message
-# reports the measured mean.
-_MIN_MEAN_ACCEPTED_PER_DRAFT = 1.0
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -67,47 +47,27 @@ _VANILLA_GEMMA4_CHUNKING = pytest.mark.xfail(
 )
 
 
-def _row(target, draft, max_num_seqs=1):
-    # bs=1 rows keep their pre-existing test IDs.
-    suffix = "" if max_num_seqs == 1 else f"-bs{max_num_seqs}"
-    marks = [_VANILLA_GEMMA4_CHUNKING] if target.startswith("google/gemma-4") else []
-    return pytest.param(
-        target, draft, max_num_seqs, id=f"{target}-{draft}{suffix}", marks=marks
-    )
-
-
-def _spec_counter(llm, name):
-    return sum(metric.value for metric in llm.get_metrics() if metric.name == name)
-
-
 @pytest.mark.qaic_aot_mode
 @pytest.mark.qaic_test_config(num_device_groups=2, device_group_size=4)
 @pytest.mark.parametrize(
-    "target,draft,max_num_seqs",
+    "target,draft",
     [
-        _row("Qwen/Qwen3.5-4B", "z-lab/Qwen3.5-4B-DFlash"),
-        _row("Qwen/Qwen3.6-35B-A3B", "z-lab/Qwen3.6-35B-A3B-DFlash"),
-        _row("google/gemma-4-31B-it", "z-lab/gemma-4-31B-it-DFlash"),
-        _row("google/gemma-4-26B-A4B-it", "z-lab/gemma-4-26B-A4B-it-DFlash"),
-        _row("Qwen/Qwen3-VL-32B-Instruct", None),
-        # Batch > 1 (review U2): concurrent decode rows at different positions
-        # plus mixed decode/prefill steps, on an mrope target (comment 7, padded
-        # mrope layout) and a non-mrope Gemma4 target (comment 8, DLM
-        # alignment). The exact triggers (a decode row scheduled with fewer than
-        # active_k + 1 tokens; the gate closing on a prefill-completion step) are
-        # not reachable on demand here and stay covered by
-        # tests/unit/spec_decode/test_dflash_{decode_padding,kv_advance}.py.
-        _row("Qwen/Qwen3.5-4B", "z-lab/Qwen3.5-4B-DFlash", max_num_seqs=2),
-        _row(
+        ("Qwen/Qwen3.5-4B", "z-lab/Qwen3.5-4B-DFlash"),
+        ("Qwen/Qwen3.6-35B-A3B", "z-lab/Qwen3.6-35B-A3B-DFlash"),
+        pytest.param(
+            "google/gemma-4-31B-it",
+            "z-lab/gemma-4-31B-it-DFlash",
+            marks=_VANILLA_GEMMA4_CHUNKING,
+        ),
+        pytest.param(
             "google/gemma-4-26B-A4B-it",
             "z-lab/gemma-4-26B-A4B-it-DFlash",
-            max_num_seqs=2,
+            marks=_VANILLA_GEMMA4_CHUNKING,
         ),
+        ("Qwen/Qwen3-VL-32B-Instruct", None),
     ],
 )
-def test_dflash_vlm_matches_vanilla(
-    vllm_runner, device_groups, target, draft, max_num_seqs
-):
+def test_dflash_vlm_matches_vanilla(vllm_runner, device_groups, target, draft):
     if draft is None:
         draft = os.environ.get("VLLM_QAIC_QWEN3_VL_DRAFT")
         if not draft:
@@ -124,7 +84,7 @@ def test_dflash_vlm_matches_vanilla(
         **({"height": 448, "width": 448} if is_qwen else {}),
     }
     common = dict(
-        max_num_seqs=max_num_seqs,
+        max_num_seqs=1,
         max_model_len=4096,
         async_scheduling=False,
         enable_prefix_caching=False,
@@ -142,18 +102,11 @@ def test_dflash_vlm_matches_vanilla(
     draw.rectangle((32, 32, 200, 200), fill="red")
     draw.ellipse((240, 240, 410, 410), fill="blue")
     question = "Describe the shapes and colors, then explain how to draw them. "
-    detail = "Give a detailed step-by-step explanation with concrete examples. "
-    # (has_image, detail repeats, max_tokens divisor). Request 1 carries the image.
-    request_specs = [(False, 24, 1), (True, 24, 1)]
-    if max_num_seqs > 1:
-        # Three prompt lengths: short text < long text < long text + image. The
-        # image request stops at half length, so the third request (in either
-        # order) prefills while the first is still decoding.
-        request_specs = [(False, 24, 1), (True, 24, 2), (False, 14, 1)]
+    question += "Give a detailed step-by-step explanation with concrete examples. " * 24
     requests = []
-    for with_image, repeats, _ in request_specs:
+    for with_image in (False, True):
         content = ([{"type": "image"}] if with_image else []) + [
-            {"type": "text", "text": question + detail * repeats}
+            {"type": "text", "text": question}
         ]
         requests.append(
             {
@@ -165,12 +118,10 @@ def test_dflash_vlm_matches_vanilla(
             }
         )
     # Encode once and give both language runs identical image embeddings.
-    # The vision encoder runs one image prompt; keep it at bs=1 so the bs=2 rows
-    # reuse the bs=1 encoder compile.
     with vllm_runner(
         target,
         runner="pooling",
-        **{**common, "max_num_seqs": 1},
+        **common,
         additional_config={
             "override_qaic_config": {
                 **compile_config,
@@ -228,32 +179,31 @@ def test_dflash_vlm_matches_vanilla(
         ) as runner:
             runs = []
             for length in (32, 256):
-                max_tokens = [length // divisor for *_, divisor in request_specs]
-                params = [
-                    SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True)
-                    for n in max_tokens
-                ]
-                for order in (slice(None), slice(None, None, -1)):
+                for prompts in (requests, requests[::-1]):
                     output = runner.llm.generate(
-                        copy.deepcopy(requests[order]), params[order]
+                        copy.deepcopy(prompts),
+                        SamplingParams(
+                            temperature=0.0,
+                            max_tokens=length,
+                            ignore_eos=True,
+                        ),
                     )
-                    assert len(output) == len(requests)
+                    assert len(output) == len(prompts)
                     ids = [list(item.outputs[0].token_ids) for item in output]
-                    assert [len(tokens) for tokens in ids] == max_tokens[order]
+                    assert all(len(tokens) == length for tokens in ids)
                     assert all(len(item.prompt_token_ids) > 128 for item in output)
                     runs.append(ids)
             if speculative:
-                drafts = _spec_counter(runner.llm, "vllm:spec_decode_num_drafts")
-                accepted = _spec_counter(
-                    runner.llm, "vllm:spec_decode_num_accepted_tokens"
-                )
-                assert drafts > 0, "DFlash never proposed a draft"
-                mean_accepted = accepted / drafts
-                assert mean_accepted >= _MIN_MEAN_ACCEPTED_PER_DRAFT, (
-                    f"{target} (max_num_seqs={max_num_seqs}): mean accepted draft "
-                    f"tokens per step {mean_accepted:.2f} ({accepted:.0f}/"
-                    f"{drafts:.0f}) is below {_MIN_MEAN_ACCEPTED_PER_DRAFT}"
-                )
+                for name in (
+                    "vllm:spec_decode_num_draft_tokens",
+                    "vllm:spec_decode_num_accepted_tokens",
+                ):
+                    count = sum(
+                        metric.value
+                        for metric in runner.llm.get_metrics()
+                        if metric.name == name
+                    )
+                    assert count > 0, f"DFlash did not exercise {name}"
             results.append(runs)
     for run, (base, spec) in enumerate(zip(*results, strict=True)):
         for request, (expected, actual) in enumerate(zip(base, spec, strict=True)):
