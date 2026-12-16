@@ -900,13 +900,30 @@ class QaicPlatform(Platform):
                         spec_config.max_num_new_slots_for_drafting
                         * scheduler_config.max_num_seqs
                     )
+                if is_dflash and scheduler_config.enable_chunked_prefill:
                     # The drafting slots widen the batch budget; keep each
                     # request's prefill chunk within one device call. vLLM
                     # rejects thresholds above max_model_len.
                     __max_chunk = min(__max_prefill_seq_len, model_config.max_model_len)
-                    if not (
-                        0 < scheduler_config.long_prefill_token_threshold <= __max_chunk
-                    ):
+                    __threshold = scheduler_config.long_prefill_token_threshold
+                    # The threshold also caps decode requests (1 + K tokens).
+                    __min_chunk = spec_config.max_num_new_slots_for_drafting + 1
+                    if 0 < __threshold < __min_chunk:
+                        raise ValueError(
+                            f"DFlash needs long_prefill_token_threshold >= "
+                            f"{__min_chunk} (num_speculative_tokens + 1) so verify "
+                            f"steps are not truncated; got {__threshold}. Unset it "
+                            f"or raise it to at most {__max_chunk}."
+                        )
+                    if __threshold > __max_chunk:
+                        logger.warning(
+                            "DFlash caps long_prefill_token_threshold %d -> %d "
+                            "(QAIC prefill_seq_len) so a prefill chunk fits one "
+                            "device call.",
+                            __threshold,
+                            __max_chunk,
+                        )
+                    if not 0 < __threshold <= __max_chunk:
                         scheduler_config.long_prefill_token_threshold = __max_chunk
                 # Include drafting slots in the cap, not in the previous budget.
                 scheduler_config.max_num_batched_tokens = min(

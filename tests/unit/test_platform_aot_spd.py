@@ -164,3 +164,36 @@ def test_dflash_prefill_chunks_are_capped_at_prefill_seq_len(
     else:
         assert scheduler.max_num_batched_tokens == max_num_seqs * 128
         assert scheduler.long_prefill_token_threshold == threshold
+
+
+def _dflash_threshold_config(threshold, enable_chunked_prefill=True):
+    config = _multimodal_spd_config("dflash", "qwen3_vl", async_scheduling=False)
+    config.speculative_config.max_num_new_slots_for_drafting = 15
+    config.scheduler_config.enable_chunked_prefill = enable_chunked_prefill
+    config.scheduler_config.long_prefill_token_threshold = threshold
+    return config
+
+
+def test_dflash_threshold_untouched_without_chunked_prefill(aot_platform):
+    # Without chunked prefill a prompt is scheduled whole; a 128 threshold
+    # would force partial prefills the user disabled.
+    config = _dflash_threshold_config(0, enable_chunked_prefill=False)
+    config.model_config.is_multimodal_model = False  # VLMs require chunking
+    QaicPlatform.check_and_update_config(config)
+    assert config.scheduler_config.long_prefill_token_threshold == 0
+
+
+@pytest.mark.parametrize("threshold", [1, 15])
+def test_dflash_rejects_threshold_below_verify_width(aot_platform, threshold):
+    # The threshold also caps decode requests, which need 1 + K tokens.
+    config = _dflash_threshold_config(threshold)
+    with pytest.raises(ValueError, match="long_prefill_token_threshold >= 16"):
+        QaicPlatform.check_and_update_config(config)
+
+
+def test_dflash_warns_when_capping_user_threshold(aot_platform, caplog):
+    config = _dflash_threshold_config(4096)
+    with caplog.at_level("WARNING"):
+        QaicPlatform.check_and_update_config(config)
+    assert config.scheduler_config.long_prefill_token_threshold == 128
+    assert "caps long_prefill_token_threshold 4096 -> 128" in caplog.text
