@@ -182,13 +182,23 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             len(shape) != 3 or shape[-1] != self.vocab_size for shape in logits_shapes
         ):
             raise ValueError("DFlash target QPC must return vocabulary logits.")
+        # The 2B-token verification specialization itself must return B logits.
+        verify_shapes = (
+            (self.decode_bsz, decode_width),
+            (self.decode_bsz, block_size, self.vocab_size),
+        )
         if self.dflash_hybrid and (
-            self.decode_bsz,
-            block_size,
-            self.vocab_size,
-        ) not in map(tuple, logits_shapes):
+            len(input_shapes) != len(logits_shapes)
+            or verify_shapes
+            not in {
+                (tuple(ids), tuple(logits))
+                for ids, logits in zip(input_shapes, logits_shapes, strict=True)
+            }
+        ):
             raise ValueError(
-                "Qwen3.5 DFlash QPC needs block-sized verification logits."
+                "Qwen3.5 DFlash QPC needs block-sized verification logits in the "
+                f"{decode_width}-token verification specialization; recompile the "
+                f"target with dflash block_size={block_size}."
             )
 
     def _load_multimodal_dflash_vlm(self) -> None:

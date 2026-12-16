@@ -489,6 +489,28 @@ def test_hybrid_requires_block_sized_verification_logits(model_type, batch_size)
         QaicMultiModal._load_multimodal(model)
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("batch_size", [1, 2, 4, 8])
+@pytest.mark.parametrize(
+    "logits",
+    [
+        # Block-sized logits only in the prefill specialization.
+        lambda bsz: [[bsz, 16, 32], [bsz, 32, 32]],
+        # Per-binding lists of different lengths cannot be paired.
+        lambda bsz: [[bsz, 16, 32]],
+    ],
+    ids=["prefill-only", "unpaired"],
+)
+def test_hybrid_pairs_verification_inputs_and_logits(model_type, batch_size, logits):
+    model = _vlm_model(model_type, batch_size=batch_size)
+    original = model.session.get_bindings_shapes
+    model.session.get_bindings_shapes = lambda names: (
+        {"logits": logits(batch_size)} if names == ["logits"] else original(names)
+    )
+    with pytest.raises(ValueError, match="block-sized verification logits"):
+        QaicMultiModal._load_multimodal(model)
+
+
 @pytest.mark.parametrize("name", ["past_key.0", "past_key.0_RetainedState"])
 @pytest.mark.parametrize("ctx_len", [512, 4096])
 @pytest.mark.parametrize("headroom", [-1, 0])
