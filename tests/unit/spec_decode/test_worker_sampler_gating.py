@@ -14,6 +14,7 @@ import pytest
 import torch
 
 import vllm_qaic.v1.sample as sample_package
+import vllm_qaic.worker.model_runner as model_runner_module
 import vllm_qaic.worker.worker as worker_module
 from vllm_qaic.model_loader.qaic import QaicCausalLM
 from vllm_qaic.worker.model_runner import QaicModelRunnerAoT
@@ -57,6 +58,56 @@ def _stub_init_device(monkeypatch, worker, runner):
             Util=lambda: SimpleNamespace(getDeviceIds=lambda: (None, [19]))
         ),
     )
+
+
+def test_ods_prefix_cache_repetition_penalty_warns_only_when_affected(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(
+        model_runner_module.logger,
+        "warning_once",
+        lambda message: warnings.append(message),
+    )
+    scheduler_output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                num_computed_tokens=4,
+                sampling_params=SimpleNamespace(repetition_penalty=1.2),
+            )
+        ]
+    )
+
+    QaicModelRunnerAoT._warn_ods_prefix_cache_penalty(scheduler_output)
+
+    assert warnings == [
+        "repetition_penalty with on-device sampling ignores prompt "
+        "tokens served from the prefix cache."
+    ]
+
+
+def test_ods_prefix_cache_warning_ignores_neutral_or_uncached_requests(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(
+        model_runner_module.logger,
+        "warning_once",
+        lambda message: warnings.append(message),
+    )
+    scheduler_output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                num_computed_tokens=0,
+                sampling_params=SimpleNamespace(repetition_penalty=1.2),
+            ),
+            SimpleNamespace(
+                num_computed_tokens=7,
+                sampling_params=SimpleNamespace(repetition_penalty=1.0),
+            ),
+            SimpleNamespace(num_computed_tokens=2, sampling_params=None),
+        ]
+    )
+
+    QaicModelRunnerAoT._warn_ods_prefix_cache_penalty(scheduler_output)
+
+    assert warnings == []
 
 
 def test_no_spec_does_not_import_or_require_numba(monkeypatch):

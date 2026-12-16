@@ -948,10 +948,6 @@ class QaicPlatform(Platform):
                 vllm_config.kv_transfer_config
                 and vllm_config.kv_transfer_config.kv_role != "kv_consumer"
             ), "On-device sampling with disaggregated serving requires kv_consumer role"
-            assert not vllm_config.cache_config.enable_prefix_caching, (
-                "On-device sampling does not support prefix caching yet; "
-                "disable enable_prefix_caching"
-            )
 
         # Disaggregated prefill/decode is supported standalone for now
         if vllm_config.kv_transfer_config:

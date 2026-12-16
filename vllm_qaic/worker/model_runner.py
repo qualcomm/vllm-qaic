@@ -2418,6 +2418,25 @@ class QaicModelRunnerAoT(GPUModelRunner):
         super()._update_states(scheduler_output)
         if freed_mm_hashes and has_ec_transfer() and not get_ec_transfer().is_producer:
             get_ec_transfer().free_caches(freed_mm_hashes)
+        if self.model.include_sampler and not self.is_kv_consumer:
+            self._warn_ods_prefix_cache_penalty(scheduler_output)
+
+    @staticmethod
+    def _warn_ods_prefix_cache_penalty(scheduler_output: SchedulerOutput) -> None:
+        # ODS repetition history only sees tokens prefilled on device. Prefix-cache
+        # hits skip those prompt tokens, so non-neutral penalties use incomplete history.
+        for new_req in scheduler_output.scheduled_new_reqs:
+            sampling = new_req.sampling_params
+            if (
+                new_req.num_computed_tokens > 0
+                and sampling is not None
+                and sampling.repetition_penalty != 1.0
+            ):
+                logger.warning_once(
+                    "repetition_penalty with on-device sampling ignores prompt "
+                    "tokens served from the prefix cache."
+                )
+                return
 
     def make_encoder_model_runner_output(
         self,
