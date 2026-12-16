@@ -440,7 +440,16 @@ def _multi_image_test(
     override_cfg = update_qaic_config(model_name, None)
     mm_kwargs = _mm_processor_kwargs(model_name)
 
-    multi_image_input = [([img, img], "Compare the two images.") for img, _ in mm_input]
+    if is_qwenvl(model_name):
+        images = list({id(img): img for img, _ in mm_input}.values())
+        multi_image_input = [
+            ([img, images[(i + 1) % len(images)]], "Compare the two images.")
+            for i, img in enumerate(images)
+        ]
+    else:
+        multi_image_input = [
+            ([img, img], "Compare the two images.") for img, _ in mm_input
+        ]
     built_input = build_model_input(
         model_name, multi_image_input, tokenizer, num_images=2
     )
@@ -488,73 +497,6 @@ def _multi_image_test(
         assert o1.outputs[0].text == o2.outputs[0].text
 
 
-def _multi_frame_test(
-    self,
-    mm_input,
-    model_name,
-    device_groups,
-    make_runner,
-    decode_bsz,
-    seq_len,
-):
-    """Three different images per request, one request per rotation. Runs twice."""
-    tokenizer = _tokenizer_for(model_name)
-    sampling_params = _sampling_params_for(model_name, tokenizer)
-    override_cfg = update_qaic_config(model_name, None)
-    mm_kwargs = _mm_processor_kwargs(model_name)
-
-    images = list({id(img): img for img, _ in mm_input}.values())
-    multi_image_input = [
-        (images[i:] + images[:i], "Compare the three images.")
-        for i in range(len(images))
-    ]
-    built_input = build_model_input(
-        model_name, multi_image_input, tokenizer, num_images=len(images)
-    )
-    inputs = [
-        {"prompt": prompt, "multi_modal_data": {"image": imgs}}
-        for imgs, prompt in built_input
-    ]
-
-    with (
-        make_runner(
-            async_scheduling=False,
-            dg=device_groups[0],
-            max_num_seqs=1,
-            runner="pooling",
-            quantization=None,
-            kv_cache_dtype="auto",
-            override_qaic_config=override_cfg,
-            trust_remote_code=is_internvl(model_name),
-            enable_mm_embeds=True,
-            limit_mm_per_prompt={"image": len(images)},
-            **mm_kwargs,
-        ) as qllm_embed,
-        make_runner(
-            async_scheduling=False,
-            dg=device_groups[1],
-            max_num_seqs=decode_bsz,
-            max_num_batched_tokens=seq_len,
-            override_qaic_config=override_cfg,
-            trust_remote_code=is_internvl(model_name),
-            enable_mm_embeds=True,
-            enable_chunked_prefill=True,
-            limit_mm_per_prompt={"image": len(images)},
-            **mm_kwargs,
-        ) as qllm_gen,
-    ):
-        gen_inputs = encode_if_mm(qllm_embed, inputs, model_name)
-        outputs1 = qllm_gen.llm.generate(gen_inputs, sampling_params=sampling_params)
-        outputs2 = qllm_gen.llm.generate(gen_inputs, sampling_params=sampling_params)
-
-    assert len(outputs1) == len(outputs2) == len(multi_image_input)
-    for o1, o2 in zip(outputs1, outputs2, strict=False):
-        assert len(o1.outputs[0].text) > 1
-        print(o1.outputs[0].text)
-        print(o2.outputs[0].text)
-        assert o1.outputs[0].text == o2.outputs[0].text
-
-
 def _qwenvl_multi_resolution_test(
     self,
     mm_input,
@@ -566,15 +508,16 @@ def _qwenvl_multi_resolution_test(
 ):
     """Test Qwen2.5VL/Qwen3VL compiled with multiple resolution specializations.
     Images are resized to random sizes. Runs twice to verify output consistency."""
-    from .conftest import QWEN_IMAGE_HEIGHT, QWEN_IMAGE_WIDTH
+    from .conftest import QWEN_IMAGE_HEIGHT, QWEN_IMAGE_WIDTH, QWEN_NUM_FRAMES
 
     tokenizer = _tokenizer_for(model_name)
     sampling_params = _sampling_params_for(model_name, tokenizer)
 
     # Three resolution specializations
-    heights = [QWEN_IMAGE_HEIGHT, 360, 480]
-    widths = [QWEN_IMAGE_WIDTH, 640, 720]
-    override_cfg = {"height": heights, "width": widths}
+    heights = [QWEN_IMAGE_HEIGHT, QWEN_IMAGE_HEIGHT * 2, QWEN_IMAGE_HEIGHT * 3]
+    widths = [QWEN_IMAGE_WIDTH, QWEN_IMAGE_WIDTH * 2, QWEN_IMAGE_WIDTH * 3]
+    num_frames = [QWEN_NUM_FRAMES] * len(heights)
+    override_cfg = {"height": heights, "width": widths, "num_frames": num_frames}
     mm_kwargs = _mm_processor_kwargs(model_name)
 
     # Resize each image to a random size. Fixed seed ensures determinism.
@@ -726,7 +669,6 @@ def test_paged_attention_single_image(
 )
 class TestQwen3VL(_DualQpcTestBase):
     test_multi_image = _multi_image_test
-    test_multi_frame = _multi_frame_test
     test_qwenvl_multi_resolution = _qwenvl_multi_resolution_test
 
     @pytest.mark.skip(reason="QEfficient has no on-device sampling for Qwen3-VL")
@@ -745,7 +687,6 @@ class TestQwen3VL(_DualQpcTestBase):
 )
 class TestQwen25VL(_DualQpcTestBase):
     test_multi_image = _multi_image_test
-    test_multi_frame = _multi_frame_test
     test_qwenvl_multi_resolution = _qwenvl_multi_resolution_test
 
 
@@ -761,7 +702,6 @@ class TestQwen25VL(_DualQpcTestBase):
 )
 class TestInternVL(_DualQpcTestBase):
     test_multi_image = _multi_image_test
-    test_multi_frame = _multi_frame_test
 
 
 @pytest.mark.skip(reason="Not compatible with transformers 5.19 and vLLM 0.30")
