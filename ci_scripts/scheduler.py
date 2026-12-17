@@ -34,7 +34,7 @@ except ImportError:
     from qaicrt import QDevStatus, QStatus
     from qaicrt import Util as _qaic_util
 
-_DEFAULT_TIMEOUT_S = 1800.0
+_DEFAULT_TIMEOUT_S = 2700.0
 # Devices need a brief settling window after release before reuse
 _DEFAULT_COOLDOWN_S = 5.0
 _WAKE_FALLBACK_S = 5.0

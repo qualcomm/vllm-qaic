@@ -22,7 +22,7 @@ cd "$SCRIPT_DIR/.." || exit
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 HOST="localhost"
-TIMEOUT="1800"
+TIMEOUT="2700"
 
 # Parse arguments
 POSITIONAL=()
