@@ -30,8 +30,10 @@ from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm_qaic.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import GenerationTask, SupportedTask
+from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.import_utils import PlaceholderModule
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import (
@@ -828,6 +830,76 @@ class QaicModelRunnerAoT(GPUModelRunner):
         # execute through decode, so every consumer row needs the same MDT shape.
         return num_reqs if self.is_kv_consumer else self.num_decodes
 
+    def _calc_mrope_positions(
+        self,
+        scheduler_output: SchedulerOutput,
+        req_start_offsets: np.ndarray | None = None,
+    ) -> None:
+        """Fill ``self.mrope_positions`` for the scheduled requests.
+
+        Mirrors GPUModelRunner._calc_mrope_positions (vLLM v0.30.0). The single
+        deviation: when ``req_start_offsets`` is given, request ``i``'s slice is
+        written starting at ``req_start_offsets[i]`` instead of at a running
+        pointer advanced by the scheduler's (unpadded) token counts. QAIC pads
+        decode rows to ``active_k + 1`` tokens, so ``positions_np`` and every
+        consumer of ``mrope_positions_np`` use the padded layout; a packed write
+        would hand each row after a short decode row (and all prefill rows)
+        another request's mrope positions. Padded tail slots are left untouched
+        (they carry no real tokens and are masked or discarded downstream).
+        With ``req_start_offsets=None`` (or no padding) the result is identical
+        to upstream.
+        """
+        mrope_pos_ptr = 0
+        for index, req_id in enumerate(self.input_batch.req_ids):
+            req = self.requests[req_id]
+            assert req.mrope_positions is not None
+
+            if req_start_offsets is not None:
+                # QAIC deviation: start at this request's padded offset.
+                mrope_pos_ptr = int(req_start_offsets[index])
+
+            num_computed_tokens = self.input_batch.num_computed_tokens_cpu[index]
+            num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
+            num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
+                req.prompt_token_ids, req.prompt_embeds
+            )
+
+            if num_computed_tokens + num_scheduled_tokens > num_prompt_tokens:
+                prompt_part_len = max(0, num_prompt_tokens - num_computed_tokens)
+                completion_part_len = max(0, num_scheduled_tokens - prompt_part_len)
+            else:
+                prompt_part_len = num_scheduled_tokens
+                completion_part_len = 0
+
+            assert num_scheduled_tokens == prompt_part_len + completion_part_len
+
+            if prompt_part_len > 0:
+                # prompt's mrope_positions are pre-computed
+                dst_start = mrope_pos_ptr
+                dst_end = mrope_pos_ptr + prompt_part_len
+                src_start = num_computed_tokens
+                src_end = num_computed_tokens + prompt_part_len
+
+                self.mrope_positions.cpu[:, dst_start:dst_end] = req.mrope_positions[
+                    :, src_start:src_end
+                ]
+                mrope_pos_ptr += prompt_part_len
+
+            if completion_part_len > 0:
+                # compute completion's mrope_positions on-the-fly
+                dst_start = mrope_pos_ptr
+
+                assert req.mrope_position_delta is not None
+                MRotaryEmbedding.get_next_input_positions_tensor(
+                    out=self.mrope_positions.np,
+                    out_offset=dst_start,
+                    mrope_position_delta=req.mrope_position_delta,
+                    context_len=num_computed_tokens + prompt_part_len,
+                    num_new_tokens=completion_part_len,
+                )
+
+                mrope_pos_ptr += completion_part_len
+
     def _pool(
         self,
         hidden_states: torch.Tensor,
@@ -942,7 +1014,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
         )
         positions_np = self.positions_np[:total_tokens]
         if self.uses_mrope:
-            self._calc_mrope_positions(scheduler_output)
+            # Write mrope positions in the same (padded) layout as positions_np.
+            self._calc_mrope_positions(
+                scheduler_output,
+                req_start_offsets=(
+                    cu_num_tokens[:num_reqs] - num_scheduled_tokens[:num_reqs]
+                ),
+            )
 
         token_indices = (
             positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
@@ -1563,8 +1641,16 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 decode_block_table, decode_slot_ids = None, None
 
             if self.max_decode_tokens > 1:
-                # mark padded positions as -1 so QAIC hardware ignores them
-                decode_positions[decode_input_ids == -1] = -1
+                padding_mask = decode_input_ids == -1
+                if self.speculative_config.use_dflash():
+                    # Token-table padding may contain rejected or previous-request IDs.
+                    query_positions = self.query_pos.np[: self.num_decode_tokens]
+                    scheduled_tokens = cast(
+                        np.ndarray, self.signal_num_scheduled_tokens
+                    )[: self.num_decodes]
+                    decode_limits = np.repeat(scheduled_tokens, self.active_k + 1)
+                    padding_mask |= query_positions >= decode_limits
+                decode_positions[..., padding_mask] = -1
 
             # prefill arrays
             prefill_input_ids: np.ndarray = input_ids[
@@ -1708,13 +1794,15 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     self.num_decodes : self.input_batch.num_reqs
                 ]
                 # DFlash: bind per-chunk TLM hidden-state buffers for the DLM.
+                # Match the QPC's exported feature width, which may differ
+                # from the target model's configured hidden size.
                 # Reuse the cached buffers (grown on demand) instead of
                 # reallocating them each prefill; the proposer drains and copies
                 # them out every step before the next prefill, so reuse is safe.
                 tlm_prefill_hidden_chunks = None
                 if _dflash_prefill:
                     _n_chunks = self.model.num_prefill_chunks(prefill_cum_sum)
-                    _hidden_size = self.model_config.get_hidden_size()
+                    _hidden_size = self.model.tlm_hidden_size
                     _pfl = self.model.prefill_seq_len
                     # Must match the QPC's hidden_states binding dtype (float16 for
                     # mxfp6/mxint8 models) or setData rejects the buffer.
@@ -1754,7 +1842,9 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     assert tlm_prefill_hidden_chunks is not None
                     self.drafter.build_prefill_pending(
                         prefill_cum_sum,
-                        prefill_positions,
+                        prefill_positions[0]
+                        if self.model.uses_mrope
+                        else prefill_positions,
                         prefill_block_ids,
                         prefill_is_partial,
                         hidden_states_prefill,
@@ -1981,8 +2071,10 @@ class QaicModelRunnerAoT(GPUModelRunner):
         spec_config = self.speculative_config
         propose_drafts_after_bookkeeping = False
         if spec_config is not None and not self.is_kv_producer:
+            # DFlash writes a bonus-token slot in addition to the K drafts.
+            draft_positions = self.num_spec_tokens + int(spec_config.use_dflash())
             input_fits_in_drafter = spec_decode_common_attn_metadata is not None and (
-                spec_decode_common_attn_metadata.max_seq_len + self.num_spec_tokens
+                spec_decode_common_attn_metadata.max_seq_len + draft_positions
                 <= self.effective_drafter_max_model_len
             )
             # QAIC: draft_model always proposes after bookkeeping because
@@ -2009,6 +2101,11 @@ class QaicModelRunnerAoT(GPUModelRunner):
         if self.model.include_sampler:
             num_nans_in_logits = None
 
+        if getattr(self.model, "dflash_hybrid", False):
+            # Acceptance is now known: stage the inputs to commit during the
+            # next verification call, without running the target a second time.
+            self.model.queue_dflash_prefix(valid_sampled_token_ids[: self.num_decodes])
+
         # DFlash: advance DLM KV cache for prefilled requests every step, even when
         # decode drafting is skipped (e.g. sequence too long for the drafter).
         if (
@@ -2019,7 +2116,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
         ):
             self.drafter.update_prefill_kv()
             if not propose_drafts_after_bookkeeping:
-                # Gate is batch-wide: advance others' DLM KV via a discarded forward.
+                # Keep shorter requests' DLM KV current; out-of-context rows skip.
                 self.drafter.propose(
                     self.input_batch,
                     valid_sampled_token_ids,
@@ -2117,10 +2214,17 @@ class QaicModelRunnerAoT(GPUModelRunner):
         the TLM decode hidden states into it via the bound output."""
         # Public num_speculative_tokens is block_size - 1, so block_size = K + 1.
         block_size = self.speculative_config.num_speculative_tokens + 1
-        hidden_size = self.model_config.get_hidden_size()
+        hidden_size = self.model.tlm_hidden_size
         decode_bsz = self.model.decode_bsz
-        _hs_info = self.model.get_io_shape_and_dtype("hidden_states", is_input=False)
-        self._dflash_hidden_dtype = _hs_info[1] if _hs_info is not None else np.float32
+        hidden_info = self.model.get_io_shape_and_dtype(
+            self.model.tlm_hidden_states_name, is_input=False
+        )
+        if hidden_info is None:
+            raise ValueError("DFlash target QPC is missing projected hidden states.")
+        _, self._dflash_hidden_dtype, _ = hidden_info
+        assert self.drafter is not None
+        if hidden_size != self.drafter.hidden_size:
+            raise ValueError("DFlash target/draft feature widths must match.")
         self._tlm_hidden_buf = np.zeros(
             (decode_bsz, block_size, hidden_size), dtype=self._dflash_hidden_dtype
         )
@@ -2231,7 +2335,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
         decode_num_tokens = decode_bsz * self.max_decode_tokens
         decode_input_ids = np.array([0] * decode_num_tokens, dtype=np.int64)
         if self.uses_mrope:
-            decode_positions = np.array([[0] * decode_bsz] * 4, dtype=np.int64)
+            decode_positions = np.zeros((4, decode_num_tokens), dtype=np.int64)
         else:
             decode_positions = np.array([0] * decode_num_tokens, dtype=np.int64)
         decode_block_ids = np.arange(decode_bsz, dtype=np.int64)

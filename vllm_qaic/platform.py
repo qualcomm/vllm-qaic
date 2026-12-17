@@ -608,6 +608,10 @@ class QaicPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        spec_config = vllm_config.speculative_config
+        is_dflash = spec_config is not None and spec_config.method == "dflash"
+        if vllm_config.kv_transfer_config and is_dflash:
+            raise ValueError("DFlash requires running without kv_transfer_config.")
         if _HAS_TRITON and not cls.is_aot:
             if "QAIC_NUM_CORES" not in os.environ:
                 os.environ.setdefault("QAIC_NUM_CORES", str(cls.get_num_cores()))
@@ -716,9 +720,20 @@ class QaicPlatform(Platform):
         assert not (vllm_config.lora_config and model_config.is_multimodal_model), (
             "LORA with Multi-modality is not yet supported for QAIC backend"
         )
-        assert not (
-            vllm_config.speculative_config and model_config.is_multimodal_model
-        ), "SPD with Multi-modality is not yet supported for QAIC backend"
+        if cls.is_aot and spec_config is not None:
+            cls._check_aot_speculative_config(vllm_config)
+
+        if spec_config and model_config.is_multimodal_model:
+            from vllm_qaic.utils.qaic_utils import DFLASH_VLM_MODEL_TYPES
+
+            if (
+                not is_dflash
+                or model_config.hf_config.model_type not in DFLASH_VLM_MODEL_TYPES
+            ):
+                raise ValueError(
+                    "QAIC multimodal speculative decoding currently supports "
+                    "DFlash with Qwen3.5, Qwen3.5-MoE, Qwen3-VL, and Gemma4 only."
+                )
 
         if (
             cls.is_aot
@@ -790,9 +805,6 @@ class QaicPlatform(Platform):
                     "Falling back to non-async scheduling."
                 )
                 scheduler_config.async_scheduling = False
-
-        if cls.is_aot and vllm_config.speculative_config is not None:
-            cls._check_aot_speculative_config(vllm_config)
 
         cache_config = vllm_config.cache_config
         if cache_config and cls.is_aot:
@@ -875,13 +887,47 @@ class QaicPlatform(Platform):
                 # budget.  Setting max_num_batched_tokens to this value simultaneously
                 # gives the scheduler the correct per-step budget AND sizes the buffers
                 # large enough to never overflow after decode expansion.
+                __max_prefill_seq_len = (
+                    max(__prefill_seq_len)
+                    if isinstance(__prefill_seq_len, (list, tuple))
+                    else __prefill_seq_len
+                )
+                max_num_batched_tokens = (
+                    scheduler_config.max_num_seqs * __max_prefill_seq_len
+                )
+                if is_dflash:
+                    max_num_batched_tokens += (
+                        spec_config.max_num_new_slots_for_drafting
+                        * scheduler_config.max_num_seqs
+                    )
+                if is_dflash and scheduler_config.enable_chunked_prefill:
+                    # The drafting slots widen the batch budget; keep each
+                    # request's prefill chunk within one device call. vLLM
+                    # rejects thresholds above max_model_len.
+                    __max_chunk = min(__max_prefill_seq_len, model_config.max_model_len)
+                    __threshold = scheduler_config.long_prefill_token_threshold
+                    # The threshold also caps decode requests (1 + K tokens).
+                    __min_chunk = spec_config.max_num_new_slots_for_drafting + 1
+                    if 0 < __threshold < __min_chunk:
+                        raise ValueError(
+                            f"DFlash needs long_prefill_token_threshold >= "
+                            f"{__min_chunk} (num_speculative_tokens + 1) so verify "
+                            f"steps are not truncated; got {__threshold}. Unset it "
+                            f"or raise it to at most {__max_chunk}."
+                        )
+                    if __threshold > __max_chunk:
+                        logger.warning(
+                            "DFlash caps long_prefill_token_threshold %d -> %d "
+                            "(QAIC prefill_seq_len) so a prefill chunk fits one "
+                            "device call.",
+                            __threshold,
+                            __max_chunk,
+                        )
+                    if not 0 < __threshold <= __max_chunk:
+                        scheduler_config.long_prefill_token_threshold = __max_chunk
+                # Include drafting slots in the cap, not in the previous budget.
                 scheduler_config.max_num_batched_tokens = min(
-                    scheduler_config.max_num_seqs
-                    * (
-                        max(__prefill_seq_len)
-                        if isinstance(__prefill_seq_len, (list, tuple))
-                        else __prefill_seq_len
-                    ),
+                    max_num_batched_tokens,
                     scheduler_config.max_num_batched_tokens,
                 )
                 # Without chunked prefill a prompt is scheduled whole, so the
@@ -1173,8 +1219,10 @@ class QaicPlatform(Platform):
             ec_transfer_config is not None
             and ec_transfer_config.is_ec_transfer_instance
         )
-        if model_config.multimodal_config is not None and not ec_enabled:
-            model_config.multimodal_config.mm_processor_cache_gb = 0
+        if model_config.multimodal_config is not None:
+            if not ec_enabled:
+                model_config.multimodal_config.mm_processor_cache_gb = 0
+            model_config.multimodal_config.mm_device_do_normalize = False
 
         is_vision_encoder = (
             model_config.runner_type == "pooling"

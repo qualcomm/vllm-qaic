@@ -52,9 +52,13 @@ LLM(
 )
 ```
 
-!!! warning "SpD and Multimodal are mutually exclusive"
-    Speculative decoding cannot be combined with multimodal models. Do not include
-    `draft_override_qaic_config` alongside `height`/`width` in the same configuration.
+!!! note "DFlash with multimodal models"
+    In AOT mode, supported VLMs can combine `draft_override_qaic_config` with
+    `height`/`width` when `speculative_config.method="dflash"`. Async
+    scheduling is not supported with AOT speculative decoding; QAIC disables it
+    automatically and logs a warning. Other speculative decoding methods,
+    including `draft_model`, are not supported with VLMs. See
+    [DFlash Speculative Decoding](../features/speculative_decoding.md#dflash-speculative-decoding).
 
 ### `override_qaic_config` Fields
 

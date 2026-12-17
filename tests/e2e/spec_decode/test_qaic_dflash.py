@@ -3,8 +3,11 @@
 # SPDX-License-Identifier: BSD-3-Clause-Clear
 # ------------------------------------------------------------------
 
+import json
+from pathlib import Path
 import random
 
+from huggingface_hub import snapshot_download
 import pytest
 from vllm import SamplingParams
 
@@ -131,48 +134,103 @@ class TestQaicDFlash:
 # base+DFlash) via qaic_runner_factory, so it does not use the class's single
 # dflash `qaic_model`. The marker only advertises the device count (4) so the
 # collection-time skip logic reserves enough devices.
+def _prepare_dflash2_checkpoint(draft_model, destination):
+    """Expose public DFlash2 metadata as native config with unchanged weights."""
+    snapshot = Path(
+        snapshot_download(
+            draft_model,
+            revision="27aa911ddb040c61adeeade08e92949e24c9e17b",
+            allow_patterns=["*.json", "*.safetensors"],
+        )
+    )
+    metadata = json.loads((snapshot / "config.json").read_text())
+    config = {**metadata["transformer_layer_config"], **metadata}
+    for field in ("auto_map", "speculators_config"):
+        config.pop(field, None)
+    config["model_type"] = "qwen3"
+    config["dflash_config"] = {
+        "block_size": metadata["block_size"],
+        "target_layer_ids": metadata["aux_hidden_state_layer_ids"],
+        "mask_token_id": metadata["mask_token_id"],
+        "sample_from_anchor": metadata["sample_from_anchor"],
+        "causal": not metadata.get("sliding_window_non_causal", False),
+        **{
+            field: metadata[field]
+            for field in (
+                "conv_kernel_size",
+                "conv_group_size",
+                "selector_rank",
+                "selector_top_k",
+            )
+        },
+    }
+    destination.mkdir()
+    (destination / "config.json").write_text(json.dumps(config))
+    for source in snapshot.iterdir():
+        if source.name != "config.json" and source.is_file():
+            (destination / source.name).symlink_to(source.resolve())
+    return str(destination)
+
+
 @pytest.mark.qaic_test_config(num_device_groups=1, device_group_size=4)
-def test_dflash_matches_base_greedy(qaic_runner_factory, sample_prompts):
+@pytest.mark.parametrize("max_tokens", [32, 256])
+@pytest.mark.parametrize(
+    "draft_model,block_size",
+    [
+        ("z-lab/Qwen3-4B-DFlash-b16", 16),
+        ("RedHatAI/Qwen3-4B-speculator.dflash2", 9),
+    ],
+)
+def test_dflash_matches_base_greedy(
+    qaic_runner_factory, sample_prompts, max_tokens, draft_model, block_size, tmp_path
+):
     """Lossless-equivalence check: greedy decoding from the base TLM alone must be
     token-identical to greedy decoding from base + DFlash. DFlash only accepts a
     draft when it equals the TLM's own argmax, so the sequences must match exactly.
 
-    Full precision (no mxfp6/mxint8 — compiler default 16-bit) keeps the TLM
-    numerically identical across both runs, so an exact match is the right bar.
-    The two models are built sequentially to hold only 4 devices at a time."""
+    Use matching unquantized settings and require exact equality, including
+    across the different decode shapes. The two models are built sequentially
+    to hold only 4 devices at a time."""
     prompts = list(sample_prompts)[:4]
-    max_tokens = 32
+    sampling = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=True)
     tlm = "Qwen/Qwen3-4B"
+    seq_len = ((_DFLASH_SEQ_LEN + block_size - 1) // block_size) * block_size
     # Full-precision compile: no quantization knobs (mxfp6/mxint8 omitted).
-    tlm_override = {"num_cores": 8, "prefill_seq_len": _DFLASH_SEQ_LEN}
+    tlm_override = {"num_cores": 8, "prefill_seq_len": seq_len}
+    draft_override = {"num_cores": 8, "prefill_seq_len": block_size}
+    if block_size == 9:
+        draft_override.update(node_precision_info=True, use_onnx_subfunctions=False)
+        draft_model = _prepare_dflash2_checkpoint(
+            draft_model, tmp_path / "dflash2-native-config"
+        )
 
     with qaic_runner_factory(
         tlm,
         speculative_config=None,
-        seq_len=_DFLASH_SEQ_LEN,
+        seq_len=seq_len,
         override_qaic_config=tlm_override,
         device_group_size=4,
     ) as base_model:
-        base = base_model.generate_greedy(prompts, max_tokens)
+        base = base_model.llm.generate(prompts, sampling)
 
     with qaic_runner_factory(
         tlm,
         speculative_config={
             "method": "dflash",
-            "model": "z-lab/Qwen3-4B-DFlash-b16",
-            "num_speculative_tokens": _DFLASH_BLOCK_SIZE - 1,
+            "model": draft_model,
+            "num_speculative_tokens": block_size - 1,
         },
-        seq_len=_DFLASH_SEQ_LEN,
+        seq_len=seq_len,
         override_qaic_config=tlm_override,
-        draft_override_qaic_config={
-            "num_cores": 8,
-            "prefill_seq_len": _DFLASH_BLOCK_SIZE,
-        },
+        draft_override_qaic_config=draft_override,
         device_group_size=4,
     ) as dflash_model:
-        spec = dflash_model.generate_greedy(prompts, max_tokens)
+        spec = dflash_model.llm.generate(prompts, sampling)
 
-    for i, ((base_ids, _), (spec_ids, _)) in enumerate(zip(base, spec, strict=True)):
+    for i, (base_output, spec_output) in enumerate(zip(base, spec, strict=True)):
+        base_ids = list(base_output.outputs[0].token_ids)
+        spec_ids = list(spec_output.outputs[0].token_ids)
+        assert len(base_ids) == len(spec_ids) == max_tokens
         assert spec_ids == base_ids, (
             f"DFlash greedy output diverged from base greedy for prompt {i}:\n"
             f"  base  : {base_ids}\n"
