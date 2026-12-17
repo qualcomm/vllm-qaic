@@ -55,6 +55,7 @@ def update_qaic_config(model_name: str, base_cfg: dict | None, **updates) -> dic
         cfg["height"] = QWEN_IMAGE_HEIGHT
         cfg["width"] = QWEN_IMAGE_WIDTH
         cfg["num_frames"] = QWEN_NUM_FRAMES
+        cfg["use_onnx_subfunctions"] = True
     return cfg
 
 
@@ -103,6 +104,8 @@ def create_qeff_model_and_processor(
         if is_qwenvl(model_name):
             compile_args["height"] = QWEN_IMAGE_HEIGHT
             compile_args["width"] = QWEN_IMAGE_WIDTH
+            compile_args["num_frames"] = QWEN_NUM_FRAMES
+            compile_args["use_onnx_subfunctions"] = True
             compile_args["mm_processor_kwargs"] = QWEN_PROCESSOR_KWARGS
     qeff_model.compile(**compile_args)
     return qeff_model, processor

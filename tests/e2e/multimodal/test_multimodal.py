@@ -517,7 +517,12 @@ def _qwenvl_multi_resolution_test(
     heights = [QWEN_IMAGE_HEIGHT, QWEN_IMAGE_HEIGHT * 2, QWEN_IMAGE_HEIGHT * 3]
     widths = [QWEN_IMAGE_WIDTH, QWEN_IMAGE_WIDTH * 2, QWEN_IMAGE_WIDTH * 3]
     num_frames = [QWEN_NUM_FRAMES] * len(heights)
-    override_cfg = {"height": heights, "width": widths, "num_frames": num_frames}
+    override_cfg = {
+        "height": heights,
+        "width": widths,
+        "num_frames": num_frames,
+        "use_onnx_subfunctions": True,
+    }
     mm_kwargs = _mm_processor_kwargs(model_name)
 
     # Resize each image to a random size. Fixed seed ensures determinism.
