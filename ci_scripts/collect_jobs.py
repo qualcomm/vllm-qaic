@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 _MARKER = "qaic_test_config"
+_FIXTURE_CONFIGURED = {"disagg_server", "qaic_runner_factory"}
 
 
 def _is_aot_mode() -> bool:
@@ -119,6 +120,11 @@ class _JobCollectorPlugin:
                 sort_keys=True,
                 default=str,
             )
+            # Disaggregated and spec-decode jobs set their compile options in
+            # fixtures, which the key cannot see. Key them by test module, so
+            # classes in one module (which share a fixture) still serialize.
+            if set(representative.fixturenames) & _FIXTURE_CONFIGURED:
+                qpc_fields = representative.nodeid.split("::", 1)[0]
 
             self.jobs.append(
                 {
