@@ -635,7 +635,6 @@ class QAICInferenceSession:
             index,
         )
         if self.model_family in (
-            KVCacheModelFamily.MINIMAX_M3,
             KVCacheModelFamily.DEEPSEEK_V4,
             KVCacheModelFamily.GLM,
         ):
