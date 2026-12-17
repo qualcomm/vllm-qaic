@@ -68,6 +68,7 @@ def test_non_cohere_registration_does_not_import_torchaudio(model_type):
 
 
 def test_lazy_cohere_classes_are_cached_and_serializable_in_fresh_process():
+    pytest.importorskip("torchaudio")
     import vllm_qaic.model_loader.qaic_custom_mm_processor as processors
 
     classes = (

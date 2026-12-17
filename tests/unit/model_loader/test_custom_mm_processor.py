@@ -20,7 +20,6 @@ from transformers.models.cohere_asr import CohereAsrFeatureExtractor
 from transformers.models.whisper import WhisperFeatureExtractor
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal.processing import InputProcessingContext
-from vllm.transformers_utils.processors.cohere_asr import CohereASRProcessor
 
 import vllm_qaic.model_loader.qaic_custom_mm_processor as processors
 
@@ -50,6 +49,7 @@ def native_extractor():
 
 @pytest.fixture
 def processing_info(tmp_path, tokenizer, native_extractor):
+    pytest.importorskip("torchaudio")
     # Exercise real native save/load and ProcessorMixin validation offline.
     native_extractor.save_pretrained(tmp_path)
     mm_config = MultiModalConfig(mm_device_do_normalize=False)
@@ -165,6 +165,8 @@ def test_cohere_request_text_kwargs_override_config(
 
 
 def test_cohere_processor_is_cached_per_processing_info(processing_info):
+    from vllm.transformers_utils.processors.cohere_asr import CohereASRProcessor
+
     processor = processing_info.get_hf_processor()
     assert isinstance(processor, CohereASRProcessor)
     assert processor.tokenizer is processing_info.ctx.tokenizer
@@ -192,6 +194,7 @@ def test_cohere_loader_preserves_model_and_revision(processing_info, monkeypatch
 
 
 def test_cohere_real_processor_constructor_rejects_non_extractor(tokenizer):
+    pytest.importorskip("torchaudio")
     with pytest.raises(TypeError):
         processors.QaicCohereASRProcessor(object(), tokenizer, max_feature_frames=3504)
 
@@ -509,6 +512,8 @@ def test_cohere_native_multichunk_audio_is_rejected(processing_info):
 def test_custom_processor_registration_stays_model_scoped(
     monkeypatch, model_type, processor_name, info_name, dummy_name, model_name
 ):
+    if model_type == "cohere_asr":
+        pytest.importorskip("torchaudio")
     register = Mock(return_value=Mock())
     monkeypatch.setattr(processors.MULTIMODAL_REGISTRY, "register_processor", register)
     processors.register_qaic_custom_mm_processor(model_type)
