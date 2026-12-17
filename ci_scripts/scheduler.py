@@ -34,7 +34,7 @@ except ImportError:
     from qaicrt import QDevStatus, QStatus
     from qaicrt import Util as _qaic_util
 
-_DEFAULT_TIMEOUT_S = 1800.0
+_DEFAULT_TIMEOUT_S = 2700.0
 # Devices need a brief settling window after release before reuse
 _DEFAULT_COOLDOWN_S = 5.0
 _WAKE_FALLBACK_S = 5.0
@@ -106,6 +106,11 @@ class Job:
     is_compile_cold: bool = False
 
 
+# Devices are grouped by QID range (0-31, 32-63, ...); a job's devices must
+# all come from one group.
+_DEVICE_GROUP_SIZE = 32
+
+
 class DevicePool:
     """In-memory device pool. The scheduler is the sole authority over
     devices for this run - no cross-process locking needed."""
@@ -121,9 +126,16 @@ class DevicePool:
         with self._lock:
             now = time.monotonic()
             available = [d for d in self._free if self._cooldown_until.get(d, 0) <= now]
-            if len(available) < count:
+            chosen = None
+            for group in sorted({d // _DEVICE_GROUP_SIZE for d in available}):
+                in_group = sorted(
+                    d for d in available if d // _DEVICE_GROUP_SIZE == group
+                )
+                if len(in_group) >= count:
+                    chosen = in_group[:count]
+                    break
+            if chosen is None:
                 return None
-            chosen = available[:count]
             for d in chosen:
                 self._free.remove(d)
             return chosen

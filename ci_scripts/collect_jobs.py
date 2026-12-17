@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 _MARKER = "qaic_test_config"
+_FIXTURE_CONFIGURED = {"disagg_server", "qaic_runner_factory"}
 
 
 def _is_aot_mode() -> bool:
@@ -97,6 +98,33 @@ class _JobCollectorPlugin:
             decode_bsz = config.getoption("decode_bsz")
             dtype = _resolve(representative, config, "dtype")
             kv_dtype = _resolve(representative, config, "kv_dtype", default="auto")
+            # A module-scoped job can mix 1- and 2-device tests; reserve for the
+            # largest so every test in the job can get its devices.
+            num_devices = max(_num_devices(item, config) for item in scope_items)
+            # Fields that change the compiled QPC; jobs sharing a key reuse one
+            # compile, so omitting any of these lets different QPCs race.
+            # Unset and default (False/empty) values compile the same QPC, so
+            # they are dropped to keep such jobs in one group.
+            qpc_fields = json.dumps(
+                {
+                    key: value
+                    for key in (
+                        "speculative_config",
+                        "override_qaic_config",
+                        "enable_prefix_caching",
+                        "enable_lora",
+                        "max_loras",
+                    )
+                    if (value := _resolve(representative, config, key))
+                },
+                sort_keys=True,
+                default=str,
+            )
+            # Disaggregated and spec-decode jobs set their compile options in
+            # fixtures, which the key cannot see. Key them by test module, so
+            # classes in one module (which share a fixture) still serialize.
+            if set(representative.fixturenames) & _FIXTURE_CONFIGURED:
+                qpc_fields = representative.nodeid.split("::", 1)[0]
 
             self.jobs.append(
                 {
@@ -110,8 +138,10 @@ class _JobCollectorPlugin:
                         decode_bsz,
                         dtype,
                         kv_dtype,
+                        num_devices,
+                        qpc_fields,
                     ],
-                    "num_devices": _num_devices(representative, config),
+                    "num_devices": num_devices,
                     "base_args": self.base_args,
                 }
             )

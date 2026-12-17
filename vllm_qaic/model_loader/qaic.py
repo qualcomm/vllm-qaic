@@ -2865,7 +2865,9 @@ def _get_qaic_compile_config(
         from .qaic_session_np import VLLM_KV_CACHE_PREFIX
 
         cfg["kv_cache_prefix"] = VLLM_KV_CACHE_PREFIX
-    if qaic_config is not None:
+    # QEffAutoLoraModelForCausalLM.export forwards every compile kwarg to
+    # torch.onnx.export, which rejects qaic_config.
+    if qaic_config is not None and not vllm_config.lora_config:
         # qeff_model.compile(**cfg) is the production boundary that applies
         # blocking and MoE transforms. Do not drop this nested configuration.
         cfg["qaic_config"] = qaic_config
