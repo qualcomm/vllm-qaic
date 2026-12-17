@@ -579,6 +579,10 @@ def _qwenvl_multi_resolution_test(
         assert o1.outputs[0].text == o2.outputs[0].text
 
 
+@pytest.mark.skip(
+    reason="QEfficient paged-KV Qwen2.5-VL export has no batch_index input, but "
+    "its language dummy inputs still include it"
+)
 @pytest.mark.qaic_test_config(
     model_name="Qwen/Qwen2.5-VL-3B-Instruct",
     ctx_len=4096,
