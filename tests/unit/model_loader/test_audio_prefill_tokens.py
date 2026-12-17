@@ -47,7 +47,7 @@ def model():
         include_sampler=False,
         comp_ctx_lengths_prefill=None,
         comp_ctx_lengths_decode=None,
-        _dflash_prefill_hidden_scratch=None,
+        _prefill_hidden_scratch=None,
         use_async_scheduling=False,
         default_mm_kwargs={"input_features": np.zeros((1, 8, 1), np.float16)},
         decode_batch_inputs_by_k={

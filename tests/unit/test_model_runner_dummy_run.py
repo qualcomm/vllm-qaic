@@ -267,7 +267,10 @@ def test_shared_dummy_run_preserves_sampling_and_non_audio_inputs(
     expected_prefill_positions = np.arange(runner.model.prefill_seq_len)
     if uses_mrope:
         assert prefill["positions"].shape == (4, 1, runner.model.prefill_seq_len)
-        assert decode["positions"].shape == (4, runner.model.decode_bsz)
+        assert decode["positions"].shape == (
+            4,
+            runner.model.decode_bsz * runner.max_decode_tokens,
+        )
         expected_prefill_positions = np.tile(expected_prefill_positions, (4, 1, 1))
     np.testing.assert_array_equal(prefill["positions"], expected_prefill_positions)
     for phase, batch in (("decode", 2), ("prefill", 1)):

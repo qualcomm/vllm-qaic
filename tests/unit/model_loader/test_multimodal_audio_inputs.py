@@ -23,6 +23,8 @@ def make_audio_model(
         bindings["feature_lengths"] = ([1], np.dtype(np.int64))
     model = SimpleNamespace(
         config=SimpleNamespace(model_type=model_type),
+        is_dflash_vlm=False,
+        dflash_hybrid=False,
         session=SimpleNamespace(
             input_names=list(bindings),
             binding_index_map={name: index for index, name in enumerate(bindings)},
