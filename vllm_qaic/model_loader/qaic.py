@@ -63,6 +63,11 @@ lock = threading.Lock()
 UINT16_MAX = np.iinfo(np.uint16).max  # 65535
 
 
+def _gate_lora_export(qeff: Any) -> None:
+    e = qeff.export
+    qeff.export = lambda **kw: e(**{k: v for k, v in kw.items() if k != "qaic_config"})
+
+
 class QaicCompilationComplete(Exception):
     def __init__(
         self,
@@ -1951,7 +1956,7 @@ def load_qaic_model(
 
                 # get adaptername_to_id
                 adaptername_to_id = qeff_model.active_adapter_to_id
-
+                _gate_lora_export(qeff_model)
             else:
                 logger.info(
                     "Transforming and compiling model[%s] using QEfficient library",
@@ -2317,7 +2322,10 @@ def search_adapters_in_cache(base_model_name: str) -> list[LoRAModulePath]:
     for model_dir in [
         m for m in hf_dirs if m.startswith("models")
     ]:  # walk through all models or adapter subdirs
-        root, dirs, files = next(os.walk(f"{hf_root}/{model_dir}/snapshots"))
+        snapshot_walk = next(os.walk(f"{hf_root}/{model_dir}/snapshots"), None)
+        if snapshot_walk is None:
+            continue
+        root, dirs, files = snapshot_walk
         if len(dirs) and os.path.isfile(f"{root}/{dirs[0]}/adapter_config.json"):
             cached_lora_module_paths.append(
                 LoRAModulePath(
