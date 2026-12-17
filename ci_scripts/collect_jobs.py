@@ -97,6 +97,25 @@ class _JobCollectorPlugin:
             decode_bsz = config.getoption("decode_bsz")
             dtype = _resolve(representative, config, "dtype")
             kv_dtype = _resolve(representative, config, "kv_dtype", default="auto")
+            # Fields that change the compiled QPC; jobs sharing a key reuse one
+            # compile, so omitting any of these lets different QPCs race.
+            # Unset and default (False/empty) values compile the same QPC, so
+            # they are dropped to keep such jobs in one group.
+            qpc_fields = json.dumps(
+                {
+                    key: value
+                    for key in (
+                        "speculative_config",
+                        "override_qaic_config",
+                        "enable_prefix_caching",
+                        "enable_lora",
+                        "max_loras",
+                    )
+                    if (value := _resolve(representative, config, key))
+                },
+                sort_keys=True,
+                default=str,
+            )
 
             self.jobs.append(
                 {
@@ -110,6 +129,8 @@ class _JobCollectorPlugin:
                         decode_bsz,
                         dtype,
                         kv_dtype,
+                        _num_devices(representative, config),
+                        qpc_fields,
                     ],
                     "num_devices": _num_devices(representative, config),
                     "base_args": self.base_args,
