@@ -69,11 +69,6 @@ lock = threading.Lock()
 UINT16_MAX = np.iinfo(np.uint16).max  # 65535
 
 
-def _gate_lora_export(qeff: Any) -> None:
-    e = qeff.export
-    qeff.export = lambda **kw: e(**{k: v for k, v in kw.items() if k != "qaic_config"})
-
-
 class QaicCompilationComplete(Exception):
     def __init__(
         self,
@@ -2074,7 +2069,7 @@ def load_qaic_model(
 
                 # get adaptername_to_id
                 adaptername_to_id = qeff_model.active_adapter_to_id
-                _gate_lora_export(qeff_model)
+
             else:
                 logger.info(
                     "Transforming and compiling model[%s] using QEfficient library",
