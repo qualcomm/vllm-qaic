@@ -67,7 +67,9 @@ Support varies by QPC mode (Single vs Dual). Dual QPC uses the `kv_offload` arch
 
 !!! warning "Multimodal limitations"
     - Multimodal models use the `kv_offload` architecture (vision encoder on separate device group)
-    - Cannot combine with speculative decoding
+    - Draft-model speculative decoding with supported VLMs requires `method="dflash"`;
+      other methods, including `draft_model`, are not supported. See
+      [DFlash Speculative Decoding](../features/speculative_decoding.md#dflash-speculative-decoding)
     - See [Multimodal Guide](../features/multimodal.md) for configuration details
 
 ---
