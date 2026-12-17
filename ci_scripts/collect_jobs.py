@@ -97,6 +97,9 @@ class _JobCollectorPlugin:
             decode_bsz = config.getoption("decode_bsz")
             dtype = _resolve(representative, config, "dtype")
             kv_dtype = _resolve(representative, config, "kv_dtype", default="auto")
+            # A module-scoped job can mix 1- and 2-device tests; reserve for the
+            # largest so every test in the job can get its devices.
+            num_devices = max(_num_devices(item, config) for item in scope_items)
             # Fields that change the compiled QPC; jobs sharing a key reuse one
             # compile, so omitting any of these lets different QPCs race.
             # Unset and default (False/empty) values compile the same QPC, so
@@ -129,10 +132,10 @@ class _JobCollectorPlugin:
                         decode_bsz,
                         dtype,
                         kv_dtype,
-                        _num_devices(representative, config),
+                        num_devices,
                         qpc_fields,
                     ],
-                    "num_devices": _num_devices(representative, config),
+                    "num_devices": num_devices,
                     "base_args": self.base_args,
                 }
             )
