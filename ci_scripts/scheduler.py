@@ -106,6 +106,11 @@ class Job:
     is_compile_cold: bool = False
 
 
+# Devices are grouped by QID range (0-31, 32-63, ...); a job's devices must
+# all come from one group.
+_DEVICE_GROUP_SIZE = 32
+
+
 class DevicePool:
     """In-memory device pool. The scheduler is the sole authority over
     devices for this run - no cross-process locking needed."""
@@ -121,9 +126,16 @@ class DevicePool:
         with self._lock:
             now = time.monotonic()
             available = [d for d in self._free if self._cooldown_until.get(d, 0) <= now]
-            if len(available) < count:
+            chosen = None
+            for group in sorted({d // _DEVICE_GROUP_SIZE for d in available}):
+                in_group = sorted(
+                    d for d in available if d // _DEVICE_GROUP_SIZE == group
+                )
+                if len(in_group) >= count:
+                    chosen = in_group[:count]
+                    break
+            if chosen is None:
                 return None
-            chosen = available[:count]
             for d in chosen:
                 self._free.remove(d)
             return chosen
