@@ -4,12 +4,38 @@
 # ------------------------------------------------------------------
 """Isolated regressions for the optional Cohere processor dependency."""
 
+import importlib.util
 from multiprocessing.reduction import ForkingPickler
 import subprocess
 import sys
 import textwrap
+from unittest.mock import Mock
 
 import pytest
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("marked", [False, True])
+def test_torchaudio_marker_only_skips_marked_tests(monkeypatch, installed, marked):
+    from tests import conftest
+
+    item = Mock()
+    item.get_closest_marker.return_value = object() if marked else None
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        Mock(return_value=object() if installed else None),
+    )
+
+    conftest.pytest_collection_modifyitems(None, None, [item])
+
+    if marked and not installed:
+        item.add_marker.assert_called_once()
+        skip = item.add_marker.call_args.args[0]
+        assert skip.name == "skip"
+        assert skip.kwargs["reason"] == "torchaudio package is not installed"
+    else:
+        item.add_marker.assert_not_called()
 
 
 @pytest.mark.parametrize("model_type", ["whisper", "qwen2_5_vl", "gemma3", "gemma4"])
@@ -67,8 +93,8 @@ def test_non_cohere_registration_does_not_import_torchaudio(model_type):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.torchaudio_installed
 def test_lazy_cohere_classes_are_cached_and_serializable_in_fresh_process():
-    pytest.importorskip("torchaudio")
     import vllm_qaic.model_loader.qaic_custom_mm_processor as processors
 
     classes = (

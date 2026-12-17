@@ -49,7 +49,6 @@ def native_extractor():
 
 @pytest.fixture
 def processing_info(tmp_path, tokenizer, native_extractor):
-    pytest.importorskip("torchaudio")
     # Exercise real native save/load and ProcessorMixin validation offline.
     native_extractor.save_pretrained(tmp_path)
     mm_config = MultiModalConfig(mm_device_do_normalize=False)
@@ -74,12 +73,14 @@ def waveform(num_samples, sampling_rate):
     return (0.2 * np.sin(2 * np.pi * 440 * time)).astype(np.float32)
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_native_processor_rejects_wrong_sample_rate(processing_info):
     processor = processing_info.get_hf_processor()
     with pytest.raises(ValueError, match="sampling rate"):
         processor(audio=[np.zeros(16000, dtype=np.float32)], sampling_rate=8000)
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_native_processor_owns_feature_validity(processing_info):
     processor = processing_info.get_hf_processor()
     output = processor(
@@ -94,6 +95,7 @@ def test_cohere_native_processor_owns_feature_validity(processing_info):
 
 @pytest.mark.parametrize("valid_frames", [100, 126, 127, 128, 3499])
 @pytest.mark.parametrize("extra_samples", [0, 159])
+@pytest.mark.torchaudio_installed
 def test_cohere_native_values_lengths_and_token_budget(
     processing_info, native_extractor, valid_frames, extra_samples
 ):
@@ -124,6 +126,7 @@ def test_cohere_native_values_lengths_and_token_budget(
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.torchaudio_installed
 def test_cohere_context_applies_floating_dtype_only(processing_info, dtype):
     processing_info.ctx.model_config.dtype = dtype
     extractor = processing_info.get_feature_extractor()
@@ -138,6 +141,7 @@ def test_cohere_context_applies_floating_dtype_only(processing_info, dtype):
 
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize("request_override", [None, False, True])
+@pytest.mark.torchaudio_installed
 def test_cohere_request_text_kwargs_override_config(
     processing_info, configured, request_override
 ):
@@ -164,6 +168,7 @@ def test_cohere_request_text_kwargs_override_config(
     assert processing_info.get_hf_processor() is processor
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_processor_is_cached_per_processing_info(processing_info):
     from vllm.transformers_utils.processors.cohere_asr import CohereASRProcessor
 
@@ -177,6 +182,7 @@ def test_cohere_processor_is_cached_per_processing_info(processing_info):
     assert other_info.get_hf_processor().tokenizer is processor.tokenizer
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_loader_preserves_model_and_revision(processing_info, monkeypatch):
     extractor = processors.QaicCohereASRFeatureExtractor(feature_size=128)
     load = Mock(return_value=extractor)
@@ -193,14 +199,15 @@ def test_cohere_loader_preserves_model_and_revision(processing_info, monkeypatch
     assert extractor.max_duration == 20.0
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_real_processor_constructor_rejects_non_extractor(tokenizer):
-    pytest.importorskip("torchaudio")
     with pytest.raises(TypeError):
         processors.QaicCohereASRProcessor(object(), tokenizer, max_feature_frames=3504)
 
 
 @pytest.mark.parametrize("feature_capacity", [256, 512, 2048])
 @pytest.mark.parametrize("return_tensors", ["pt", "np"])
+@pytest.mark.torchaudio_installed
 def test_cohere_processor_rejects_overflow_before_worker_execution(
     processing_info, feature_capacity, return_tensors
 ):
@@ -233,6 +240,7 @@ def test_cohere_processor_rejects_overflow_before_worker_execution(
     assert "larger encoder context" in str(error.value)
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_processor_uses_startup_qpc_capacity_not_request_override(
     processing_info,
 ):
@@ -254,6 +262,7 @@ def test_cohere_processor_uses_startup_qpc_capacity_not_request_override(
 
 
 @pytest.mark.parametrize("feature_capacity", [256, 512, 3504, 4096])
+@pytest.mark.torchaudio_installed
 def test_cohere_upstream_dummy_audio_fits_qpc_without_changing_native_chunking(
     processing_info, feature_capacity
 ):
@@ -291,6 +300,7 @@ def test_cohere_serving_example_matches_encoder_subsampling():
     assert "--max-num-batched-tokens 4096" in section
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_feature_accessor_rejects_other_model_extractor(processing_info):
     # Transformers 5.19 checks the modality base type, not the architecture.
     processor = processing_info.get_hf_processor()
@@ -328,6 +338,7 @@ def make_shared_processor(processing_info):
     return processors.QaicCohereASRMultiModalProcessor(processing_info, dummy)
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_inherited_processing_preserves_native_audio(processing_info):
     processor = make_shared_processor(processing_info)
     audio = waveform(16000, processing_info.get_feature_extractor().sampling_rate)
@@ -345,6 +356,7 @@ def test_cohere_inherited_processing_preserves_native_audio(processing_info):
 
 
 @pytest.mark.parametrize("passthrough_only", [False, True])
+@pytest.mark.torchaudio_installed
 def test_cohere_inherited_processing_preserves_empty_and_passthrough(
     processing_info, passthrough_only
 ):
@@ -362,6 +374,7 @@ def test_cohere_inherited_processing_preserves_empty_and_passthrough(
         assert not output
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_inherited_dummy_uses_native_duration(processing_info, monkeypatch):
     dummy = processors.CohereASRDummyInputsBuilder(processing_info)
     audios = Mock(return_value="dummy-audio-boundary")
@@ -374,6 +387,7 @@ def test_cohere_inherited_dummy_uses_native_duration(processing_info, monkeypatc
     )
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_empty_processor_input_is_empty(processing_info):
     assert not processing_info.ctx.call_hf_processor(
         processing_info.get_hf_processor(), {}
@@ -381,6 +395,7 @@ def test_cohere_empty_processor_input_is_empty(processing_info):
 
 
 @pytest.mark.parametrize("return_tensors", ["pt", "np"])
+@pytest.mark.torchaudio_installed
 def test_cohere_direct_processor_preserves_tensor_format(
     processing_info, return_tensors
 ):
@@ -403,6 +418,7 @@ def test_cohere_direct_processor_preserves_tensor_format(
         np.testing.assert_array_equal(output.length, native.attention_mask.sum(-1))
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_default_normalization_hints_preserve_native_features(processing_info):
     mm_config = processing_info.ctx.model_config.get_multimodal_config()
     mm_config.mm_device_do_normalize = True
@@ -426,6 +442,7 @@ def test_cohere_default_normalization_hints_preserve_native_features(processing_
     )
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_mismatched_sampling_rate_is_not_silently_accepted(processing_info):
     with pytest.raises(ValueError, match="sampling rate"):
         processing_info.get_hf_processor()(
@@ -435,6 +452,7 @@ def test_cohere_mismatched_sampling_rate_is_not_silently_accepted(processing_inf
         )
 
 
+@pytest.mark.torchaudio_installed
 def test_cohere_native_multichunk_audio_is_rejected(processing_info):
     extractor = processing_info.get_feature_extractor()
     audio = waveform(36 * extractor.sampling_rate, extractor.sampling_rate)
@@ -451,12 +469,13 @@ def test_cohere_native_multichunk_audio_is_rejected(processing_info):
 @pytest.mark.parametrize(
     "model_type,processor_name,info_name,dummy_name,model_name",
     [
-        (
+        pytest.param(
             "cohere_asr",
             "QaicCohereASRMultiModalProcessor",
             "QaicCohereASRProcessingInfo",
             "QaicCohereASRDummyInputsBuilder",
             "CohereAsrForConditionalGeneration",
+            marks=pytest.mark.torchaudio_installed,
         ),
         (
             "qwen2_5_vl",
@@ -512,8 +531,6 @@ def test_cohere_native_multichunk_audio_is_rejected(processing_info):
 def test_custom_processor_registration_stays_model_scoped(
     monkeypatch, model_type, processor_name, info_name, dummy_name, model_name
 ):
-    if model_type == "cohere_asr":
-        pytest.importorskip("torchaudio")
     register = Mock(return_value=Mock())
     monkeypatch.setattr(processors.MULTIMODAL_REGISTRY, "register_processor", register)
     processors.register_qaic_custom_mm_processor(model_type)

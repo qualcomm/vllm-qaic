@@ -70,6 +70,7 @@ def test_audio(
         print("transcription result:", transcription.text)
 
 
+@pytest.mark.torchaudio_installed
 @pytest.mark.qaic_test_config(
     model_name="CohereLabs/cohere-transcribe-03-2026",
     dtype=None,
