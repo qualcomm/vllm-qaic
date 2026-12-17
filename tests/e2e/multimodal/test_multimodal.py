@@ -513,7 +513,7 @@ def _qwenvl_multi_resolution_test(
     tokenizer = _tokenizer_for(model_name)
     sampling_params = _sampling_params_for(model_name, tokenizer)
 
-    # Three resolution specializations
+    # Three resolution specializations: base, 2x, and 3x
     heights = [QWEN_IMAGE_HEIGHT, QWEN_IMAGE_HEIGHT * 2, QWEN_IMAGE_HEIGHT * 3]
     widths = [QWEN_IMAGE_WIDTH, QWEN_IMAGE_WIDTH * 2, QWEN_IMAGE_WIDTH * 3]
     num_frames = [QWEN_NUM_FRAMES] * len(heights)
