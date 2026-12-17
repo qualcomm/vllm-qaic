@@ -2441,7 +2441,10 @@ def search_adapters_in_cache(base_model_name: str) -> list[LoRAModulePath]:
     for model_dir in [
         m for m in hf_dirs if m.startswith("models")
     ]:  # walk through all models or adapter subdirs
-        root, dirs, files = next(os.walk(f"{hf_root}/{model_dir}/snapshots"))
+        snapshot_walk = next(os.walk(f"{hf_root}/{model_dir}/snapshots"), None)
+        if snapshot_walk is None:
+            continue
+        root, dirs, files = snapshot_walk
         if len(dirs) and os.path.isfile(f"{root}/{dirs[0]}/adapter_config.json"):
             cached_lora_module_paths.append(
                 LoRAModulePath(
