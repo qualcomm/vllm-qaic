@@ -175,7 +175,7 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
         self.vocab_size = config.get_text_config().vocab_size
         # `override_qaic_config["prefill_seq_len"]` defines the prefill chunk length.
         self.prefill_seq_len: int
-        if self.config.model_type == "whisper":
+        if self.config.model_type in ("whisper", "cohere_asr"):
             # Encoder-decoder models have chunked prefill disabled by vllm,
             # but QAIC still requires a prefill sequence length.
             # For whisper, the prefill sequence length is fixed to 1.
@@ -1128,6 +1128,17 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
                 # Keep a private buffer for input/output swapping so device
                 # writes cannot modify the shared initial image index.
                 chunk_inputs["image_idx"] = chunk_inputs["image_idx"].copy()
+            if "feature_lengths" in chunk_inputs and (
+                "encoder_attention_mask_RetainedState" not in self.session.output_names
+            ):
+                # Legacy QPCs rebuild masks from lengths; newer QPCs retain
+                # encoder validity with their cross-attention state.
+                feature_lengths = chunk_inputs["feature_lengths"]
+                batch_index = int(batch_indices[i])
+                for decode_inputs in self.decode_batch_inputs_by_k.values():
+                    decode_inputs["feature_lengths"][batch_index : batch_index + 1] = (
+                        feature_lengths
+                    )
             # chunk the request
             n_chunks: int = iids.shape[-1] // self.prefill_seq_len
 
@@ -1136,6 +1147,13 @@ class QaicCausalLM(nn.Module, SupportsLoRA):
 
             prefill_ccl_id = 0
             for chunk in range(n_chunks):
+                if chunk > 0 and "input_features" in chunk_inputs:
+                    # The first audio-prefix chunk initializes cross-attention
+                    # state. Later chunks use the loader's decode input to
+                    # reuse it while preserving the original feature lengths.
+                    chunk_inputs["input_features"] = self.default_mm_kwargs[
+                        "input_features"
+                    ]
                 lower_idx = int(chunk * self.prefill_seq_len)
                 upper_idx = int((chunk + 1) * self.prefill_seq_len)
                 chunk_inputs["input_ids"] = iids[lower_idx:upper_idx].reshape(
@@ -2357,7 +2375,7 @@ def get_hf_model(
 
     model_type = "lora" if lora_config else "default"
     if model_config.is_multimodal_model:
-        if model_config.hf_config.model_type == "whisper":
+        if model_config.hf_config.model_type in ("whisper", "cohere_asr"):
             model_type = "speech"
             del args["kv_offload"]
         elif model_config.hf_config.model_type != "internvl_chat":

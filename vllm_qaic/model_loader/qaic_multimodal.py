@@ -7,6 +7,7 @@ import importlib
 import inspect
 import math
 from collections.abc import Iterator, Set
+from typing import cast
 
 import numpy as np
 import torch
@@ -111,6 +112,7 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
         mm_input_names = [
             "pixel_values",
             "input_features",
+            "feature_lengths",
             "vision_embeds",
             "image_position_ids",
         ]
@@ -160,6 +162,23 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
                     self.default_mm_kwargs["input_features"] = np.empty(
                         _shape, dtype=v[1]
                     )
+            self.decode_batch_inputs.update(self.default_mm_kwargs)
+        elif "input_features" in self.mm_input_info:
+            input_features_shape, input_features_dtype = self.mm_input_info[
+                "input_features"
+            ]
+            decode_shape = input_features_shape.copy()
+            decode_shape[-1] = 1
+            self.default_mm_kwargs = {
+                "input_features": np.zeros(decode_shape, dtype=input_features_dtype),
+            }
+            if "feature_lengths" in self.mm_input_info:
+                feature_lengths_shape, feature_lengths_dtype = self.mm_input_info[
+                    "feature_lengths"
+                ]
+                self.default_mm_kwargs["feature_lengths"] = np.ones(
+                    feature_lengths_shape, dtype=feature_lengths_dtype
+                )
             self.decode_batch_inputs.update(self.default_mm_kwargs)
 
     def _validate_dflash_vlm_qpc(self) -> None:
@@ -545,10 +564,39 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             )
         elif "input_features" in kwargs:
             assert isinstance(kwargs["input_features"], torch.Tensor)
-            input_features_shape = self.mm_input_info["input_features"][0]
-            kwargs["input_features"] = kwargs["input_features"].reshape(
-                input_features_shape
-            )
+            if "feature_lengths" not in self.mm_input_info:
+                input_features_shape = self.mm_input_info["input_features"][0]
+                kwargs["input_features"] = kwargs["input_features"].reshape(
+                    input_features_shape
+                )
+            else:
+                target_features_shape, target_features_dtype = self.mm_input_info[
+                    "input_features"
+                ]
+                input_features = cast(
+                    np.ndarray,
+                    self._to_np(
+                        kwargs["input_features"],
+                        target_features_dtype,
+                        binding_name="input_features",
+                    ),
+                )
+                target_lengths_shape, target_lengths_dtype = self.mm_input_info[
+                    "feature_lengths"
+                ]
+                kwargs["feature_lengths"] = cast(
+                    np.ndarray,
+                    self._to_np(kwargs.pop("length"), target_lengths_dtype),
+                ).reshape(target_lengths_shape)
+                # Native processors own validity. Unlike _pad_or_crop, np.pad
+                # rejects negative padding rather than truncating real audio.
+                padding = [(0, 0)] * input_features.ndim
+                padding[-1] = (
+                    0,
+                    target_features_shape[-1] - input_features.shape[-1],
+                )
+                input_features = np.pad(input_features, padding)
+                kwargs["input_features"] = input_features.reshape(target_features_shape)
         # Gemma4: vLLM processor outputs position IDs as "pixel_position_ids"
         # but the QPC binding is named "image_position_ids". Rename before filtering.
         if "pixel_position_ids" in kwargs:
@@ -566,8 +614,7 @@ class QaicMultiModal(QaicCausalLM, SupportsMultiModal, SupportsMRoPE):
             else:
                 raise ValueError(f"Unsupported pixel_values type {type(pixel_values)}")
         elif "input_features" in kwargs:
-            # Audio model. Currently only whisper is supported with a single
-            # audio input.
+            # QAIC speech models support a single audio input per request.
             num_mm_inputs = 1
         else:
             raise ValueError(f"Unsupported multimodal inputs {kwargs.keys()}")
