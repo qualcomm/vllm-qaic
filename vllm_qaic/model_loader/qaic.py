@@ -2571,6 +2571,39 @@ def _get_qaic_compile_config(
             qpc_idx = 0 if skip_lang else 1
             if not skip_lang:
                 cfg["vision_size"] = cfg["prefill_seq_len"]
+                if getattr(hf_config, "model_type", None) == "gemma4":
+                    # QEff's dual-QPC compile forwards enable_chunking=False by
+                    # default, which widens Gemma4 prefill to prefill_seq_len +
+                    # mm_tokens_per_image. The runner submits prefill_seq_len
+                    # chunks with step-sliced image embeddings.
+                    text_config = getattr(hf_config, "text_config", hf_config)
+                    if (
+                        "enable_chunking" not in cfg
+                        and getattr(text_config, "use_bidirectional_attention", None)
+                        == "vision"
+                    ):
+                        # Bidirectional vision attention is only exact when a
+                        # whole image is inside one prefill call. Chunking
+                        # keeps it within the first chunk and falls back to
+                        # causal attention for the rest of the image, so
+                        # outputs stay coherent but may differ from the
+                        # unchunked reference.
+                        logger.warning(
+                            "Gemma4 checkpoints with "
+                            "use_bidirectional_attention='vision' (e.g. "
+                            "gemma-4-26B-A4B-it, gemma-4-31B-it) attend "
+                            "bidirectionally within each image, but the QAIC "
+                            "runner splits prompts into prefill_seq_len=%d-token "
+                            "chunks, so images spanning chunks get approximate "
+                            "(partly causal) attention and outputs may differ "
+                            "from the unchunked reference. Whole-image prefill "
+                            "scheduling is not supported on QAIC yet. For exact "
+                            "attention, set prefill_seq_len >= the longest "
+                            "prompt; set override_qaic_config="
+                            "{'enable_chunking': True} to silence this warning.",
+                            cfg["prefill_seq_len"],
+                        )
+                    cfg.setdefault("enable_chunking", True)
         else:
             assert cfg["full_batch_size"] == 1, (
                 "Multimodal models do not support batching yet. "
