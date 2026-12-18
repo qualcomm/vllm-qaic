@@ -63,17 +63,20 @@ bare module-level functions each with their own marker — the latter forces a r
 
 ### Markers that gate whether a test runs at all
 
-Registered in `pyproject.toml` and enforced in `tests/e2e/conftest.py`'s
-`pytest_collection_modifyitems`, which adds a `skip` marker at collection time with a specific
-reason:
+Registered in `pyproject.toml` and enforced by `pytest_collection_modifyitems` hooks,
+which add a `skip` marker at collection time with a specific reason:
 
 - **`qaic_aot_mode(reason=None)`** — skipped unless
   `current_platform.is_aot_inference()` is true. An optional reason customizes
   the skip message, for example `@pytest.mark.qaic_aot_mode("requires dual-QPC execution")`.
 - **`qaic_disagg_installed`** — skipped unless the `qaic_disagg` package is importable.
 - **`arctic_inference_installed`** — skipped unless the `arctic_inference` package is importable.
+- **`torchaudio_installed`** — skipped unless the `torchaudio` package is installed.
 - Device-pool sizing (not a marker, same hook) — skipped if `num_device_groups * device_group_size`
   exceeds the run's device pool (`--device-pool-size` or `len(--device-id)`).
+
+The TorchAudio marker is checked in `tests/conftest.py` for both unit and E2E tests.
+The other mode, package, and device-pool checks remain in `tests/e2e/conftest.py`.
 
 Add the appropriate mode/package marker to tests that require it instead of hand-rolling a
 platform check or `importorskip`.

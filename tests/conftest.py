@@ -5,6 +5,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm/tests/conftest.py
+import importlib.util
 import math
 from contextlib import nullcontext, suppress
 from typing import Any, TypeVar, cast
@@ -55,6 +56,17 @@ TokensTextLogprobsPromptLogprobs = tuple[
     list[dict[int, float]] | SampleLogprobs | None,
     list[dict[int, float] | None] | PromptLogprobs | None,
 ]
+
+
+def pytest_collection_modifyitems(session, config, items):
+    for item in items:
+        if (
+            item.get_closest_marker("torchaudio_installed") is not None
+            and importlib.util.find_spec("torchaudio") is None
+        ):
+            item.add_marker(
+                pytest.mark.skip(reason="torchaudio package is not installed")
+            )
 
 
 class VllmRunner:

@@ -69,6 +69,28 @@ DYNAMIC_RESOLUTION_MODELS = [
 ]
 
 
+@functools.cache
+def _get_qpc_audio_feature_capacity(qpc_path: str) -> int:
+    """Read the encoder input width without creating a device context/program."""
+    from vllm_qaic.model_loader.qaic_session_np import aicapi
+
+    qpc = qaicrt.Qpc(qpc_path)
+    status, descriptor = qpc.getIoDescriptor()
+    if status != qaicrt.QStatus.QS_SUCCESS:
+        raise RuntimeError(f"Failed to read QPC input descriptor: {qpc_path}")
+    iodesc = aicapi.IoDesc()
+    iodesc.ParseFromString(bytes(descriptor))
+    binding = next(
+        binding
+        for binding in iodesc.selected_set.bindings
+        if binding.name == "input_features"
+    )
+    return max(
+        [binding.dims[-1]]
+        + [shape.shapes[binding.index].dims[-1] for shape in iodesc.allowed_shapes]
+    )
+
+
 # Checked locally rather than via vllm.triton_utils.HAS_TRITON: importing
 # vllm.triton_utils resolves vllm.platforms.current_platform, which is still
 # being initialized (it is what imports this module).
@@ -864,6 +886,10 @@ class QaicPlatform(Platform):
                 scheduler_config.max_num_batched_tokens = getattr(
                     model_config.hf_config, "max_source_positions", 1500
                 )
+            elif model_config.hf_config.model_type == "cohere_asr":
+                # Keep the configured encoder budget; decoder prefill length
+                # does not describe the number of audio feature frames.
+                pass
             else:
                 # Prefill chunk length comes solely from
                 # override_qaic_config["prefill_seq_len"]; when unset, default to
@@ -1271,11 +1297,38 @@ class QaicPlatform(Platform):
             )
             cls._apply_dynamic_resolution_config(model_config, override_qaic_config)
 
+        if model_type == "cohere_asr":
+            cls._apply_cohere_asr_config(model_config, override_qaic_config)
+
         from vllm_qaic.model_loader.qaic_custom_mm_processor import (
             register_qaic_custom_mm_processor,
         )
 
         register_qaic_custom_mm_processor(model_type)
+
+    @classmethod
+    def _apply_cohere_asr_config(
+        cls, model_config: ModelConfig, override_qaic_config: dict
+    ) -> None:
+        from vllm_qaic.model_loader.qaic_custom_mm_processor import (
+            _get_cohere_asr_feature_capacity,
+        )
+
+        qpc_path = override_qaic_config.get("qpc_path") or os.environ.get(
+            "VLLM_QAIC_QPC_PATH"
+        )
+        if qpc_path:
+            max_feature_frames = _get_qpc_audio_feature_capacity(str(qpc_path))
+        else:
+            max_feature_frames = _get_cohere_asr_feature_capacity(
+                model_config.hf_config, override_qaic_config.get("encoder_ctx_len")
+            )
+        multimodal_config = model_config.get_multimodal_config()
+        if multimodal_config.mm_processor_kwargs is None:
+            multimodal_config.mm_processor_kwargs = {}
+        multimodal_config.mm_processor_kwargs["_qaic_max_feature_frames"] = (
+            max_feature_frames
+        )
 
     @classmethod
     def _apply_dynamic_resolution_config(
