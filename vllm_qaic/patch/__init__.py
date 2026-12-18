@@ -373,6 +373,19 @@
 #    How:
 #       Replace it with a no-op, when present, so kernel_warmup completes.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#
+# ** 22. File: patch_random_sample.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. vllm.v1.sample.ops.topk_topp_sampler.random_sample
+#    Why:
+#       Upstream draws full-vocabulary exponential noise per row, which is
+#       slow on host CPU tensors.
+#    How:
+#       Replace it with inverse-CDF sampling (one uniform draw per row).
+#    Note:
+#       Imported only when VLLM_QAIC_USE_CDF_SAMPLER=1. Off by default, since
+#       seeded requests get different tokens than upstream.
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # =================
 
 # NOTE: patch_topk_topp_sampler must stay first; it rebinds a module-level
@@ -410,6 +423,9 @@ if qaic_envs.VLLM_QAIC_TRITON_LINEAR:
     import vllm_qaic.patch.patch_linear  # noqa
 
 import vllm_qaic.patch.patch_fp8_scaled_mm  # noqa
+
+if qaic_envs.VLLM_QAIC_USE_CDF_SAMPLER:
+    import vllm_qaic.patch.patch_random_sample  # noqa
 
 # By default GDN runs on Hexagon NSP kernels, not Triton. qwen_triton_warmup
 # pre-compiles Triton GDN kernels via triton.next_power_of_2, which is absent in
