@@ -955,11 +955,18 @@ class QaicPlatform(Platform):
                         )
                     if not 0 < __threshold <= __max_chunk:
                         scheduler_config.long_prefill_token_threshold = __max_chunk
-                # Include drafting slots in the cap, not in the previous budget.
-                scheduler_config.max_num_batched_tokens = min(
-                    max_num_batched_tokens,
-                    scheduler_config.max_num_batched_tokens,
-                )
+                # A prefill producer keeps its budget (user value, or
+                # max_model_len from patch_engine_args) so one step can carry a
+                # whole prompt through the pipeline.
+                if not (
+                    vllm_config.kv_transfer_config
+                    and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+                ):
+                    # Include drafting slots in the cap, not in the previous budget.
+                    scheduler_config.max_num_batched_tokens = min(
+                        max_num_batched_tokens,
+                        scheduler_config.max_num_batched_tokens,
+                    )
                 # Without chunked prefill a prompt is scheduled whole, so the
                 # budget must fit max_model_len; QAIC still chunks on device.
                 if not scheduler_config.enable_chunked_prefill:
@@ -1050,7 +1057,7 @@ class QaicPlatform(Platform):
                 "yet supported for QAIC backend"
             )
             if vllm_config.kv_transfer_config.kv_role == "kv_producer":
-                stages = int(override_qaic_config.get("stages"))
+                stages = override_qaic_config.get("stages")
                 assert not scheduler_config.async_scheduling or (
                     stages is None
                     or int(stages) <= 1
