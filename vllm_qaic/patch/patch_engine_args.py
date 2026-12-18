@@ -15,6 +15,10 @@ Also hand ``EngineArgs.additional_config`` to the platform before
 ``ModelConfig`` resolves ``dtype="auto"`` from
 ``current_platform.supported_dtypes``, which depends on the AIC hardware
 version of the target device (``device_group`` in AoT mode).
+
+For a disagg prefill instance (``kv_producer``), default ``max_num_seqs`` to 1
+and ``max_num_batched_tokens`` to ``max_model_len`` when the user leaves them
+unset, so one sync prefill step carries a whole prompt.
 """
 
 from vllm.engine.arg_utils import EngineArgs
@@ -70,7 +74,17 @@ def _patch_create_model_config() -> None:
         # The platform otherwise only sees additional_config later, in
         # check_and_update_config, after the dtype is already fixed.
         QaicPlatform.set_engine_additional_config(self.additional_config)
-        return original(self)
+        model_config = original(self)
+        if getattr(self.kv_transfer_config, "kv_role", None) == "kv_producer":
+            # max_num_seqs is the prefill KV slot count and must be <= stages
+            # with async scheduling; vLLM's default of 256 fails that check.
+            if self.max_num_seqs is None:
+                self.max_num_seqs = 1
+            # A sync prefill step drains the pipeline before the next one, so
+            # let one step carry the whole prompt unless the user set a budget.
+            if self.max_num_batched_tokens is None:
+                self.max_num_batched_tokens = model_config.max_model_len
+        return model_config
 
     EngineArgs.create_model_config = _qaic_create_model_config
     setattr(EngineArgs, _MODEL_CONFIG_PATCHED_ATTR, True)

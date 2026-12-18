@@ -148,7 +148,8 @@ For multimodal deployments (xEyPzD), the **Encoder Cache connector** shares enco
 |-----------|-------------|
 | `--prefill-device-group` | QID range for prefill (e.g., `0..15`) |
 | `--decode-device-group` | QID range for decode (e.g., `16..23`) |
-| `--prefill-max-num-seqs` | Batch size for prefill stage |
+| `--prefill-max-num-seqs` | Max prefill requests in flight (also the prefill KV slot count). Must be ≤ `--prefill-pipeline-parallel-size` with async scheduling. Default 1. |
+| `--prefill-max-num-batched-tokens` | Prefill token budget per step, used as given. Default `--max-model-len` (whole prompt in one step). |
 | `--decode-max-num-seqs` | Batch size for decode stage |
 | `--prefill-override-qaic-config` | Compilation flags for prefill QPCs |
 | `--decode-override-qaic-config` | Compilation flags for decode QPCs |
