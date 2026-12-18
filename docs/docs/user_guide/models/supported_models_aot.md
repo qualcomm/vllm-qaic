@@ -67,7 +67,9 @@ Support varies by QPC mode (Single vs Dual). Dual QPC uses the `kv_offload` arch
 
 !!! warning "Multimodal limitations"
     - Multimodal models use the `kv_offload` architecture (vision encoder on separate device group)
-    - Cannot combine with speculative decoding
+    - Draft-model speculative decoding with supported VLMs requires `method="dflash"`;
+      other methods, including `draft_model`, are not supported. See
+      [DFlash Speculative Decoding](../features/speculative_decoding.md#dflash-speculative-decoding)
     - See [Multimodal Guide](../features/multimodal.md) for configuration details
 
 ---
@@ -99,6 +101,7 @@ Support varies by QPC mode (Single vs Dual). Dual QPC uses the `kv_offload` arch
 | Architecture | Model Family | Representative Models |
 |---|---|---|
 | **Whisper** | Whisper | [openai/whisper-tiny](https://huggingface.co/openai/whisper-tiny), [openai/whisper-base](https://huggingface.co/openai/whisper-base), [openai/whisper-small](https://huggingface.co/openai/whisper-small), [openai/whisper-medium](https://huggingface.co/openai/whisper-medium), [openai/whisper-large](https://huggingface.co/openai/whisper-large), [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) |
+| **CohereAsrForConditionalGeneration** | Cohere Transcribe | [CohereLabs/cohere-transcribe-03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026), [CohereLabs/cohere-transcribe-arabic-07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026) |
 
 ---
 

@@ -69,6 +69,28 @@ DYNAMIC_RESOLUTION_MODELS = [
 ]
 
 
+@functools.cache
+def _get_qpc_audio_feature_capacity(qpc_path: str) -> int:
+    """Read the encoder input width without creating a device context/program."""
+    from vllm_qaic.model_loader.qaic_session_np import aicapi
+
+    qpc = qaicrt.Qpc(qpc_path)
+    status, descriptor = qpc.getIoDescriptor()
+    if status != qaicrt.QStatus.QS_SUCCESS:
+        raise RuntimeError(f"Failed to read QPC input descriptor: {qpc_path}")
+    iodesc = aicapi.IoDesc()
+    iodesc.ParseFromString(bytes(descriptor))
+    binding = next(
+        binding
+        for binding in iodesc.selected_set.bindings
+        if binding.name == "input_features"
+    )
+    return max(
+        [binding.dims[-1]]
+        + [shape.shapes[binding.index].dims[-1] for shape in iodesc.allowed_shapes]
+    )
+
+
 # Checked locally rather than via vllm.triton_utils.HAS_TRITON: importing
 # vllm.triton_utils resolves vllm.platforms.current_platform, which is still
 # being initialized (it is what imports this module).
@@ -150,11 +172,15 @@ def _query_qaic_device_info(device_id: int) -> dict[str, int]:
             f"QAIC device info query for QID {device_id}: {exc}"
         ) from exc
 
-    lines = proc.stdout.strip().splitlines()
-    try:
-        result = json.loads(lines[-1]) if lines else None
-    except json.JSONDecodeError:
-        result = None
+    # libQAic may print 'Loading "<path>/libQAic.so"' lines after the result,
+    # so take the last line that parses as JSON rather than the last line.
+    result = None
+    for line in reversed(proc.stdout.strip().splitlines()):
+        try:
+            result = json.loads(line)
+            break
+        except json.JSONDecodeError:
+            continue
     if proc.returncode != 0 or not isinstance(result, dict):
         stderr_tail = proc.stderr.strip()[-500:]
         raise RuntimeError(
@@ -608,6 +634,10 @@ class QaicPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        spec_config = vllm_config.speculative_config
+        is_dflash = spec_config is not None and spec_config.method == "dflash"
+        if vllm_config.kv_transfer_config and is_dflash:
+            raise ValueError("DFlash requires running without kv_transfer_config.")
         if _HAS_TRITON and not cls.is_aot:
             if "QAIC_NUM_CORES" not in os.environ:
                 os.environ.setdefault("QAIC_NUM_CORES", str(cls.get_num_cores()))
@@ -716,9 +746,20 @@ class QaicPlatform(Platform):
         assert not (vllm_config.lora_config and model_config.is_multimodal_model), (
             "LORA with Multi-modality is not yet supported for QAIC backend"
         )
-        assert not (
-            vllm_config.speculative_config and model_config.is_multimodal_model
-        ), "SPD with Multi-modality is not yet supported for QAIC backend"
+        if cls.is_aot and spec_config is not None:
+            cls._check_aot_speculative_config(vllm_config)
+
+        if spec_config and model_config.is_multimodal_model:
+            from vllm_qaic.utils.qaic_utils import DFLASH_VLM_MODEL_TYPES
+
+            if (
+                not is_dflash
+                or model_config.hf_config.model_type not in DFLASH_VLM_MODEL_TYPES
+            ):
+                raise ValueError(
+                    "QAIC multimodal speculative decoding currently supports "
+                    "DFlash with Qwen3.5, Qwen3.5-MoE, Qwen3-VL, and Gemma4 only."
+                )
 
         if (
             cls.is_aot
@@ -791,9 +832,6 @@ class QaicPlatform(Platform):
                 )
                 scheduler_config.async_scheduling = False
 
-        if cls.is_aot and vllm_config.speculative_config is not None:
-            cls._check_aot_speculative_config(vllm_config)
-
         cache_config = vllm_config.cache_config
         if cache_config and cls.is_aot:
             if cache_config.enable_prefix_caching:
@@ -848,6 +886,10 @@ class QaicPlatform(Platform):
                 scheduler_config.max_num_batched_tokens = getattr(
                     model_config.hf_config, "max_source_positions", 1500
                 )
+            elif model_config.hf_config.model_type == "cohere_asr":
+                # Keep the configured encoder budget; decoder prefill length
+                # does not describe the number of audio feature frames.
+                pass
             else:
                 # Prefill chunk length comes solely from
                 # override_qaic_config["prefill_seq_len"]; when unset, default to
@@ -875,13 +917,47 @@ class QaicPlatform(Platform):
                 # budget.  Setting max_num_batched_tokens to this value simultaneously
                 # gives the scheduler the correct per-step budget AND sizes the buffers
                 # large enough to never overflow after decode expansion.
+                __max_prefill_seq_len = (
+                    max(__prefill_seq_len)
+                    if isinstance(__prefill_seq_len, (list, tuple))
+                    else __prefill_seq_len
+                )
+                max_num_batched_tokens = (
+                    scheduler_config.max_num_seqs * __max_prefill_seq_len
+                )
+                if is_dflash:
+                    max_num_batched_tokens += (
+                        spec_config.max_num_new_slots_for_drafting
+                        * scheduler_config.max_num_seqs
+                    )
+                if is_dflash and scheduler_config.enable_chunked_prefill:
+                    # The drafting slots widen the batch budget; keep each
+                    # request's prefill chunk within one device call. vLLM
+                    # rejects thresholds above max_model_len.
+                    __max_chunk = min(__max_prefill_seq_len, model_config.max_model_len)
+                    __threshold = scheduler_config.long_prefill_token_threshold
+                    # The threshold also caps decode requests (1 + K tokens).
+                    __min_chunk = spec_config.max_num_new_slots_for_drafting + 1
+                    if 0 < __threshold < __min_chunk:
+                        raise ValueError(
+                            f"DFlash needs long_prefill_token_threshold >= "
+                            f"{__min_chunk} (num_speculative_tokens + 1) so verify "
+                            f"steps are not truncated; got {__threshold}. Unset it "
+                            f"or raise it to at most {__max_chunk}."
+                        )
+                    if __threshold > __max_chunk:
+                        logger.warning(
+                            "DFlash caps long_prefill_token_threshold %d -> %d "
+                            "(QAIC prefill_seq_len) so a prefill chunk fits one "
+                            "device call.",
+                            __threshold,
+                            __max_chunk,
+                        )
+                    if not 0 < __threshold <= __max_chunk:
+                        scheduler_config.long_prefill_token_threshold = __max_chunk
+                # Include drafting slots in the cap, not in the previous budget.
                 scheduler_config.max_num_batched_tokens = min(
-                    scheduler_config.max_num_seqs
-                    * (
-                        max(__prefill_seq_len)
-                        if isinstance(__prefill_seq_len, (list, tuple))
-                        else __prefill_seq_len
-                    ),
+                    max_num_batched_tokens,
                     scheduler_config.max_num_batched_tokens,
                 )
                 # Without chunked prefill a prompt is scheduled whole, so the
@@ -1109,8 +1185,8 @@ class QaicPlatform(Platform):
         num_heads: int | None = None,
     ) -> str:
         # for eager mode
-        if attn_selector_config.use_mla:
-            raise NotImplementedError("QAic doesn't support MLA attention")
+        # if attn_selector_config.use_mla:
+        #     raise NotImplementedError("QAic doesn't support MLA attention")
         if attn_selector_config.use_sparse:
             raise NotImplementedError("QAic doesn't support sparse attention")
 
@@ -1173,8 +1249,10 @@ class QaicPlatform(Platform):
             ec_transfer_config is not None
             and ec_transfer_config.is_ec_transfer_instance
         )
-        if model_config.multimodal_config is not None and not ec_enabled:
-            model_config.multimodal_config.mm_processor_cache_gb = 0
+        if model_config.multimodal_config is not None:
+            if not ec_enabled:
+                model_config.multimodal_config.mm_processor_cache_gb = 0
+            model_config.multimodal_config.mm_device_do_normalize = False
 
         is_vision_encoder = (
             model_config.runner_type == "pooling"
@@ -1219,11 +1297,38 @@ class QaicPlatform(Platform):
             )
             cls._apply_dynamic_resolution_config(model_config, override_qaic_config)
 
+        if model_type == "cohere_asr":
+            cls._apply_cohere_asr_config(model_config, override_qaic_config)
+
         from vllm_qaic.model_loader.qaic_custom_mm_processor import (
             register_qaic_custom_mm_processor,
         )
 
         register_qaic_custom_mm_processor(model_type)
+
+    @classmethod
+    def _apply_cohere_asr_config(
+        cls, model_config: ModelConfig, override_qaic_config: dict
+    ) -> None:
+        from vllm_qaic.model_loader.qaic_custom_mm_processor import (
+            _get_cohere_asr_feature_capacity,
+        )
+
+        qpc_path = override_qaic_config.get("qpc_path") or os.environ.get(
+            "VLLM_QAIC_QPC_PATH"
+        )
+        if qpc_path:
+            max_feature_frames = _get_qpc_audio_feature_capacity(str(qpc_path))
+        else:
+            max_feature_frames = _get_cohere_asr_feature_capacity(
+                model_config.hf_config, override_qaic_config.get("encoder_ctx_len")
+            )
+        multimodal_config = model_config.get_multimodal_config()
+        if multimodal_config.mm_processor_kwargs is None:
+            multimodal_config.mm_processor_kwargs = {}
+        multimodal_config.mm_processor_kwargs["_qaic_max_feature_frames"] = (
+            max_feature_frames
+        )
 
     @classmethod
     def _apply_dynamic_resolution_config(

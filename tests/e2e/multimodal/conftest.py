@@ -16,8 +16,9 @@ from transformers import AutoConfig, AutoProcessor
 
 from vllm.model_executor.models.internvl import InternVLProcessor
 
-QWEN_IMAGE_HEIGHT = 140
-QWEN_IMAGE_WIDTH = 140
+QWEN_IMAGE_HEIGHT = 240
+QWEN_IMAGE_WIDTH = 320
+QWEN_NUM_FRAMES = 2
 # mm_processor_kwargs for Qwen VL models: used both in the vision LLM and QEfficient
 QWEN_PROCESSOR_KWARGS = {"min_pixels": 4 * 28 * 28, "max_pixels": 1280 * 28 * 28}
 INTERNVL_NUM_PATCHES = 7
@@ -53,6 +54,8 @@ def update_qaic_config(model_name: str, base_cfg: dict | None, **updates) -> dic
     if is_qwenvl(model_name):
         cfg["height"] = QWEN_IMAGE_HEIGHT
         cfg["width"] = QWEN_IMAGE_WIDTH
+        cfg["num_frames"] = QWEN_NUM_FRAMES
+        cfg["use_onnx_subfunctions"] = True
     return cfg
 
 
@@ -101,6 +104,7 @@ def create_qeff_model_and_processor(
         if is_qwenvl(model_name):
             compile_args["height"] = QWEN_IMAGE_HEIGHT
             compile_args["width"] = QWEN_IMAGE_WIDTH
+            compile_args["use_onnx_subfunctions"] = True
             compile_args["mm_processor_kwargs"] = QWEN_PROCESSOR_KWARGS
     qeff_model.compile(**compile_args)
     return qeff_model, processor
@@ -225,7 +229,7 @@ def mm_input(model_name: str):
         ]
 
     prompts = [
-        "What's in this image?",
+        "Describe this image in detail.",
         "What is the content of this image",
         "Describe this image in detail please.",
     ]
