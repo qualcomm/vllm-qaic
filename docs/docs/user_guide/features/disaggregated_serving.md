@@ -77,6 +77,12 @@ docker run --rm -it \
 
 ## Speculative Decoding with Disaggregated Serving
 
+!!! note "Supported methods"
+    This implementation supports `ngram`, `suffix`, and `draft_model` with
+    disaggregated serving. DFlash and DFlash2 require non-disaggregated serving
+    for both text-only and VLM targets; `method="dflash"` with `kv_transfer_config`
+    is rejected explicitly. Disaggregated DFlash support is handled separately.
+
 SpD can be layered onto disaggregated serving — proposals are generated and verified entirely on the decode node:
 
 ```text

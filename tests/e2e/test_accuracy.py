@@ -243,11 +243,29 @@ class _AccuracyTestBase:
         assert rL is not None, "[ERROR] RougeL score is None"
 
 
-@pytest.mark.qaic_test_config(enable_prefix_caching=True)
+def _accuracy_config(enable_prefix_caching: bool) -> dict:
+    model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+    return {
+        "aot": dict(
+            model_name=model_name,
+            ctx_len=256,
+            dtype="mxfp6",
+            kv_dtype="mxint8",
+            enable_prefix_caching=enable_prefix_caching,
+        ),
+        "eager": dict(
+            model_name=model_name,
+            ctx_len=256,
+            enable_prefix_caching=enable_prefix_caching,
+        ),
+    }
+
+
+@pytest.mark.qaic_test_config(_accuracy_config(enable_prefix_caching=True))
 class TestAccuracyPrefixCaching(_AccuracyTestBase):
     pass
 
 
-@pytest.mark.qaic_test_config(enable_prefix_caching=False)
+@pytest.mark.qaic_test_config(_accuracy_config(enable_prefix_caching=False))
 class TestAccuracy(_AccuracyTestBase):
     pass

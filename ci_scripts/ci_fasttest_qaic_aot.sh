@@ -19,8 +19,10 @@ trap 'rm -rf "$SCRIPT_DIR/scheduler_output"' EXIT
 
 cd "$SCRIPT_DIR/.." || exit
 
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+
 HOST="localhost"
-TIMEOUT="1800"
+TIMEOUT="2700"
 
 # Parse arguments
 POSITIONAL=()
@@ -76,7 +78,6 @@ JOBS_FILE="$OUTPUT_DIR/jobs.json"
 echo "[ci_fasttest_qaic] Collecting jobs from: tests/e2e"
 DEVICE_POOL_SIZE=$(($(tr -cd ',' <<< "$DEVICE_IDS" | wc -c) + 1))
 python3 "$SCRIPT_DIR/collect_jobs.py" tests/e2e --output "$JOBS_FILE" -- \
-    --ignore=tests/e2e/multimodal/test_multimodal.py \
     --device-pool-size "$DEVICE_POOL_SIZE" \
     --host "$HOST"
 COLLECT_STATUS=$?
