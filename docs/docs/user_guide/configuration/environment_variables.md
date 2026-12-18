@@ -13,6 +13,7 @@ QAIC-specific environment variables that control plugin behavior.
 | `VLLM_QAIC_MAX_CPU_THREADS` | int | None | Maximum CPU threads for host-side processing |
 | `VLLM_QAIC_MOS` | int | None | MOS (Memory Operating State) setting for the device |
 | `VLLM_QAIC_NUM_CORES` | int | None | Number of NSP cores to allocate per device (overrides `additional_config`) |
+| `VLLM_QAIC_QID` | str | None | Comma-separated QIDs to run AoT models on (`device_group`), indexed within `QAIC_VISIBLE_DEVICES` (overrides `additional_config`) |
 | `VLLM_QAIC_QPC_PATH` | str | None | Path to a pre-compiled QPC directory (skips compilation) |
 | `VLLM_DISABLE_LD_PRELOAD_OPT` | bool | `0` | Set to `1` to skip the automatic OpenMP tuning (`KMP_BLOCKTIME=1`, `KMP_TPAUSE=0`) applied when `libiomp5.so` is on `LD_PRELOAD` (AOT mode, CPU-bound SpD proposers) |
 | `VLLM_TORCH_QAIC_BASE_PATH` | str | `/opt/qti-aic/integrations/torch_qaic` | Base path for torch_qaic wheels (PYT mode) |
