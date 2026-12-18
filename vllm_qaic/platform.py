@@ -150,11 +150,15 @@ def _query_qaic_device_info(device_id: int) -> dict[str, int]:
             f"QAIC device info query for QID {device_id}: {exc}"
         ) from exc
 
-    lines = proc.stdout.strip().splitlines()
-    try:
-        result = json.loads(lines[-1]) if lines else None
-    except json.JSONDecodeError:
-        result = None
+    # libQAic may print 'Loading "<path>/libQAic.so"' lines after the result,
+    # so take the last line that parses as JSON rather than the last line.
+    result = None
+    for line in reversed(proc.stdout.strip().splitlines()):
+        try:
+            result = json.loads(line)
+            break
+        except json.JSONDecodeError:
+            continue
     if proc.returncode != 0 or not isinstance(result, dict):
         stderr_tail = proc.stderr.strip()[-500:]
         raise RuntimeError(
