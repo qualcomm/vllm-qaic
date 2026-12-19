@@ -49,6 +49,25 @@ def _qaic_apply_top_k_top_p_fast(
     if p is None:
         return logits if k is None else apply_top_k_only(logits, k)
 
+    thresholds, needs_sort, *_ = _qaic_top_k_top_p_thresholds(logits, k, p)
+    rows = needs_sort.nonzero().view(-1)
+    sorted_rows = None
+    if rows.numel():
+        sorted_rows = apply_top_k_top_p_pytorch(
+            logits[rows], None if k is None else k[rows], p[rows]
+        )
+    logits.masked_fill_(logits < thresholds, -float("inf"))
+    if sorted_rows is not None:
+        logits[rows] = sorted_rows
+    return logits
+
+
+def _qaic_top_k_top_p_thresholds(
+    logits: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Per-row kept-logit thresholds and the top logits they come from."""
     batch_size, vocab_size = logits.shape
     top_ks = torch.full((batch_size,), vocab_size) if k is None else k.to(torch.long)
     has_k = top_ks < vocab_size
@@ -57,7 +76,7 @@ def _qaic_apply_top_k_top_p_fast(
     max_top_k_ids = min(max_top_k_ids, vocab_size - 1)
 
     # Top K (one extra value to detect ties at the cut-offs)
-    topk_values, _ = torch.topk(logits, k=max_top_k_ids + 1, dim=1)
+    topk_values, topk_indices = torch.topk(logits, k=max_top_k_ids + 1, dim=1)
     topk_values_asc = topk_values.flip(dims=[1])
     next_values = topk_values_asc[:, 0]
     topk_values_asc = topk_values_asc[:, 1:]
@@ -102,17 +121,7 @@ def _qaic_apply_top_k_top_p_fast(
     )
     short = ~has_k & (outside_probs.squeeze(1) > 1 - p)
     needs_sort = ~no_p & (top_p_tied | top_k_tied | short)
-
-    rows = needs_sort.nonzero().view(-1)
-    sorted_rows = None
-    if rows.numel():
-        sorted_rows = apply_top_k_top_p_pytorch(
-            logits[rows], None if k is None else k[rows], p[rows]
-        )
-    logits.masked_fill_(logits < thresholds, -float("inf"))
-    if sorted_rows is not None:
-        logits[rows] = sorted_rows
-    return logits
+    return thresholds, needs_sort, topk_values, topk_indices, next_values
 
 
 def _qaic_apply_top_k_top_p(
