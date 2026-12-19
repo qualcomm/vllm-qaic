@@ -78,6 +78,7 @@
 #       apply_top_k_top_p_pytorch. Applies to both PYT and AOT; with the flag
 #       off (the default unless VLLM_QAIC_TRITON_ALL_OPS_EN is set), AOT, whose
 #       logits are host CPU tensors, gets the PyTorch implementation.
+#       VLLM_QAIC_USE_FAST_TOPP=1 swaps that sort for a partial top-k.
 #    Note:
 #       Applied first, because apply_top_k_top_p is a module-level function that
 #       vllm.v1.sample.rejection_sampler (imported by patch_rejection_sampler)
@@ -373,6 +374,19 @@
 #    How:
 #       Replace it with a no-op, when present, so kernel_warmup completes.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#
+# ** 22. File: patch_random_sample.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. vllm.v1.sample.ops.topk_topp_sampler.random_sample
+#    Why:
+#       Upstream draws full-vocabulary exponential noise per row, which is
+#       slow on host CPU tensors.
+#    How:
+#       Replace it with inverse-CDF sampling (one uniform draw per row).
+#    Note:
+#       Imported only when VLLM_QAIC_USE_CDF_SAMPLER=1. Off by default, since
+#       seeded requests get different tokens than upstream.
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # =================
 
 # NOTE: patch_topk_topp_sampler must stay first; it rebinds a module-level
@@ -410,6 +424,9 @@ if qaic_envs.VLLM_QAIC_TRITON_LINEAR:
     import vllm_qaic.patch.patch_linear  # noqa
 
 import vllm_qaic.patch.patch_fp8_scaled_mm  # noqa
+
+if qaic_envs.VLLM_QAIC_USE_CDF_SAMPLER:
+    import vllm_qaic.patch.patch_random_sample  # noqa
 
 # By default GDN runs on Hexagon NSP kernels, not Triton. qwen_triton_warmup
 # pre-compiles Triton GDN kernels via triton.next_power_of_2, which is absent in

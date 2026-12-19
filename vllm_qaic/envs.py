@@ -66,6 +66,10 @@ if TYPE_CHECKING:
     VLLM_QAIC_TRITON_GDN: bool = False
     # Log the per-layer wall time of the Hexagon GDN core (ops/gdn_qaic.py).
     VLLM_QAIC_GDN_TIMING: bool = False
+    # Use inverse-CDF host sampling (patch_random_sample).
+    VLLM_QAIC_USE_CDF_SAMPLER: bool = False
+    # Use the partial top-k based top-p mask (patch_topk_topp_sampler).
+    VLLM_QAIC_USE_FAST_TOPP: bool = False
 
 
 # --8<-- [start:env-vars-definition]
@@ -102,6 +106,11 @@ qaic_environment_variables: dict[str, Callable[[], Any]] = {
     == "1",
     # Log the per-layer wall time of the Hexagon GDN core. Debug aid only.
     "VLLM_QAIC_GDN_TIMING": lambda: os.getenv("VLLM_QAIC_GDN_TIMING", "0") == "1",
+    # Use inverse-CDF host sampling (patch_random_sample).
+    "VLLM_QAIC_USE_CDF_SAMPLER": lambda: os.getenv("VLLM_QAIC_USE_CDF_SAMPLER", "0")
+    == "1",
+    # Use the partial top-k based top-p mask (patch_topk_topp_sampler).
+    "VLLM_QAIC_USE_FAST_TOPP": lambda: os.getenv("VLLM_QAIC_USE_FAST_TOPP", "0") == "1",
 }
 
 # Per-op Triton flags default to VLLM_QAIC_TRITON_ALL_OPS_EN (read once, when
