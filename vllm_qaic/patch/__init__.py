@@ -78,6 +78,7 @@
 #       apply_top_k_top_p_pytorch. Applies to both PYT and AOT; with the flag
 #       off (the default unless VLLM_QAIC_TRITON_ALL_OPS_EN is set), AOT, whose
 #       logits are host CPU tensors, gets the PyTorch implementation.
+#       VLLM_QAIC_USE_FAST_TOPP=1 swaps that sort for a partial top-k.
 #    Note:
 #       Applied first, because apply_top_k_top_p is a module-level function that
 #       vllm.v1.sample.rejection_sampler (imported by patch_rejection_sampler)
