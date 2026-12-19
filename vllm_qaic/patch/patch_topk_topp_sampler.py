@@ -58,9 +58,11 @@ def _qaic_apply_top_k_top_p_fast(
     has_k = top_k < vocab_size
     k_max = int(top_k.masked_fill(~has_k, 0).max())
     m = k_max if bool(has_k.all()) else max(_FAST_TOPP_CANDIDATES, k_max)
-    m = min(m, vocab_size)
+    m = min(m, vocab_size - 1)
 
-    vals = logits.topk(m, dim=-1).values
+    vals = logits.topk(m + 1, dim=-1).values
+    kth_next = vals.gather(1, top_k.clamp(max=m).unsqueeze(1)).squeeze(1)
+    vals = vals[:, :m]
     in_k = torch.arange(m).unsqueeze(0) < top_k.unsqueeze(1)
     vals.masked_fill_(~in_k, -float("inf"))
     lse = torch.where(
@@ -79,6 +81,11 @@ def _qaic_apply_top_k_top_p_fast(
     thresh[no_p & ~has_k] = -float("inf")
 
     covered = has_k | no_p | (csum[:, -1] >= p)
+    next_val = vals.gather(1, num_keep.clamp(max=m - 1).unsqueeze(1)).squeeze(1)
+    tied = (num_keep < m) & (next_val == thresh.squeeze(1))
+    kth = vals.gather(1, (top_k.clamp(max=m) - 1).unsqueeze(1)).squeeze(1)
+    tied |= has_k & (kth_next == kth) & (thresh.squeeze(1) == kth)
+    covered &= no_p | ~tied
     rows = (~covered).nonzero().view(-1)
     sorted_rows = None
     if rows.numel():
