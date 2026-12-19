@@ -33,7 +33,7 @@ from vllm_qaic.ops._triton_flags import triton_op_enabled
 triton_en = triton_op_enabled("TOPK_TOPP")
 fast_topp_en = qaic_envs.VLLM_QAIC_USE_FAST_TOPP
 
-_FAST_TOPP_CANDIDATES = 1024
+MAX_TOP_K_IDS = 1024
 
 
 def _qaic_apply_top_k_top_p_fast(
@@ -41,58 +41,75 @@ def _qaic_apply_top_k_top_p_fast(
     k: torch.Tensor | None,
     p: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Top-k/top-p on the largest logits only; same mask as the sort.
+    """Top-k/top-p on the largest logits, like QEff on-device sampling.
 
-    Rows whose top candidates do not cover p fall back to the full sort.
+    Rows the largest logits cannot decide exactly fall back to the full sort.
     The logits tensor may be updated in-place.
     """
     if p is None:
         return logits if k is None else apply_top_k_only(logits, k)
 
-    num_rows, vocab_size = logits.shape
-    top_k = (
-        torch.full((num_rows,), vocab_size, dtype=torch.long)
-        if k is None
-        else k.to(torch.long)
-    )
-    has_k = top_k < vocab_size
-    k_max = int(top_k.masked_fill(~has_k, 0).max())
-    m = k_max if bool(has_k.all()) else max(_FAST_TOPP_CANDIDATES, k_max)
-    m = min(m, vocab_size - 1)
+    batch_size, vocab_size = logits.shape
+    top_ks = torch.full((batch_size,), vocab_size) if k is None else k.to(torch.long)
+    has_k = top_ks < vocab_size
+    max_k = int(top_ks.masked_fill(~has_k, 0).max())
+    max_top_k_ids = max_k if bool(has_k.all()) else max(MAX_TOP_K_IDS, max_k)
+    max_top_k_ids = min(max_top_k_ids, vocab_size - 1)
 
-    vals = logits.topk(m + 1, dim=-1).values
-    kth_next = vals.gather(1, top_k.clamp(max=m).unsqueeze(1)).squeeze(1)
-    vals = vals[:, :m]
-    in_k = torch.arange(m).unsqueeze(0) < top_k.unsqueeze(1)
-    vals.masked_fill_(~in_k, -float("inf"))
-    lse = torch.where(
+    # Top K (one extra value to detect ties at the cut-offs)
+    topk_values, _ = torch.topk(logits, k=max_top_k_ids + 1, dim=1)
+    topk_values_asc = topk_values.flip(dims=[1])
+    next_values = topk_values_asc[:, 0]
+    topk_values_asc = topk_values_asc[:, 1:]
+    top_ks = top_ks.clamp(max=max_top_k_ids)
+    # True values in this mask indicate the positions of the non-top K values
+    topk_mask = torch.arange(max_top_k_ids).unsqueeze(0) < (
+        max_top_k_ids - top_ks
+    ).unsqueeze(1)
+    kth_values = topk_values_asc.gather(1, (max_top_k_ids - top_ks).unsqueeze(1))
+    topk_values_asc = topk_values_asc.masked_fill(topk_mask, -float("inf"))
+
+    # Top P (probabilities over the whole vocab, or over the top K if set)
+    log_norm = torch.where(
         has_k.unsqueeze(1),
-        vals.logsumexp(-1, keepdim=True),
-        logits.logsumexp(-1, keepdim=True),
+        topk_values_asc.logsumexp(dim=1, keepdim=True),
+        logits.logsumexp(dim=1, keepdim=True),
     )
-    probs = (vals - lse).exp_()
-    csum = probs.cumsum(-1)
-    num_keep = (csum - probs < p.unsqueeze(1)).logical_and_(in_k).sum(-1)
-    num_keep.clamp_(min=1)
-
+    top_probs = (topk_values_asc - log_norm).exp_()
+    topk_probs_sum = top_probs.cumsum(dim=1)
+    outside_probs = 1 - topk_probs_sum[:, -1:]
+    top_p_mask = topk_probs_sum + outside_probs <= 1 - p.unsqueeze(1)
+    top_p_mask[:, -1] = False
+    top_p_mask |= topk_mask
     no_p = p >= 1.0
-    num_keep = torch.where(no_p, top_k.clamp(max=m), num_keep)
-    thresh = vals.gather(1, (num_keep - 1).unsqueeze(1))
-    thresh[no_p & ~has_k] = -float("inf")
+    top_p_mask[no_p] = topk_mask[no_p]
+    num_masked = top_p_mask.sum(dim=1, keepdim=True)
+    thresholds = topk_values_asc.gather(1, num_masked)
+    thresholds[no_p & ~has_k] = -float("inf")
 
-    covered = has_k | no_p | (csum[:, -1] >= p)
-    next_val = vals.gather(1, num_keep.clamp(max=m - 1).unsqueeze(1)).squeeze(1)
-    tied = (num_keep < m) & (next_val == thresh.squeeze(1))
-    kth = vals.gather(1, (top_k.clamp(max=m) - 1).unsqueeze(1)).squeeze(1)
-    tied |= has_k & (kth_next == kth) & (thresh.squeeze(1) == kth)
-    covered &= no_p | ~tied
-    rows = (~covered).nonzero().view(-1)
+    # Rows that need the full sort: candidates do not reach p, or ties at
+    # the top-p or top-k cut-off that the sort would break by position.
+    all_values_asc = torch.cat([next_values.unsqueeze(1), topk_values_asc], dim=1)
+    below_values = all_values_asc.gather(1, num_masked).squeeze(1)
+    thresholds_1d = thresholds.squeeze(1)
+    top_p_tied = (num_masked.squeeze(1) > max_top_k_ids - top_ks) & (
+        below_values == thresholds_1d
+    )
+    top_k_tied = (
+        has_k
+        & (next_values == kth_values.squeeze(1))
+        & (thresholds_1d == kth_values.squeeze(1))
+    )
+    short = ~has_k & (outside_probs.squeeze(1) > 1 - p)
+    needs_sort = ~no_p & (top_p_tied | top_k_tied | short)
+
+    rows = needs_sort.nonzero().view(-1)
     sorted_rows = None
     if rows.numel():
         sorted_rows = apply_top_k_top_p_pytorch(
             logits[rows], None if k is None else k[rows], p[rows]
         )
-    logits.masked_fill_(logits < thresh, -float("inf"))
+    logits.masked_fill_(logits < thresholds, -float("inf"))
     if sorted_rows is not None:
         logits[rows] = sorted_rows
     return logits
