@@ -32,7 +32,8 @@ def _qaic_random_sample_cdf(
         uniform[i].uniform_(generator=generator)
 
     cdf = probs.cumsum_(dim=-1)
-    uniform.mul_(cdf[:, -1:])
+    total = cdf[:, -1:]
+    uniform.mul_(total).clamp_max_(total.nextafter(torch.zeros_like(total)))
     sampled = torch.searchsorted(cdf, uniform, right=True)
     return sampled.clamp_max_(vocab_size - 1).view(-1)
 
