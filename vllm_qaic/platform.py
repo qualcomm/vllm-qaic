@@ -1042,13 +1042,15 @@ class QaicPlatform(Platform):
                 "Only ngram, suffix, and draft_model based SPD types are "
                 "supported with Disaggregated serving for QAIC backend"
             )
-            assert not (
-                vllm_config.kv_transfer_config.kv_role != "kv_producer"
-                and vllm_config.cache_config.enable_prefix_caching
-            ), (
-                "Prefix caching with KV-role 'kv_consumer' or 'kv_both' not "
-                "yet supported for QAIC backend"
-            )
+            if (
+                on_device_sampling_en
+                and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            ):
+                logger.warning_once(
+                    "On-device sampling with Disaggregated serving is only "
+                    "supported in Decode cluster with no support for "
+                    "repetition penalty"
+                )
             if vllm_config.kv_transfer_config.kv_role == "kv_producer":
                 stages = int(override_qaic_config.get("stages"))
                 assert not scheduler_config.async_scheduling or (
