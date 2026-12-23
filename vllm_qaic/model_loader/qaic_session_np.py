@@ -10,8 +10,8 @@ from queue import Queue
 from typing import Any
 
 import numpy as np
-import torch
 import regex as re
+import torch
 
 from vllm_qaic.logger import init_logger
 from vllm_qaic.utils.qaic_utils import (
@@ -567,7 +567,7 @@ class QAICInferenceSession:
         return buffer_idx_to_buffer
 
     def extract_outputs(self, input_dict):
-        output_dict = dict()
+        output_dict = {}
         for bufname in self.output_names:
             if bufname in input_dict:
                 output_dict[bufname] = input_dict[bufname]
@@ -785,13 +785,12 @@ class QAICInferenceSession:
             ):
                 # Bind actual output sizes as well as the input sizes on Decode.
                 slicing_spec_handle = self.build_slicing_spec_handle_from_buffers(
-                    dict(
-                        zip(
-                            (name for name, _ in buff_map),
-                            kv_cache_buffers,
-                            strict=True,
+                    {
+                        name: buffer
+                        for (name, _), buffer in zip(
+                            buff_map, kv_cache_buffers, strict=True
                         )
-                    )
+                    }
                 )
             # Paged KV buffers are whole per-layer planes (one row per block), so
             # they are not indexed by batch slot.

@@ -104,11 +104,9 @@ class QaicWorker(WorkerBase):
 
     def sleep(self, level: int = 1) -> None:
         logger.warning("sleep mode is not supported on QAIC, ignore it.")
-        pass
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         logger.warning("sleep mode is not supported on QAIC, ignore it.")
-        pass
 
     def _configure_thread_parallelism(self):
         # Configure thread parallelism
@@ -341,14 +339,17 @@ class QaicWorkerPyt(QaicWorker):
                 * self.cache_config.gpu_memory_utilization
             )
             if self.init_snapshot.free_memory < self.requested_memory:
-                GiB = lambda b: round(b / GiB_bytes, 2)
+
+                def gibibytes(byte_count: int) -> float:
+                    return round(byte_count / GiB_bytes, 2)
+
                 raise ValueError(
                     f"Free memory on device "
-                    f"({GiB(self.init_snapshot.free_memory)}/"
-                    f"{GiB(self.init_snapshot.total_memory)} GiB) is less than "
+                    f"({gibibytes(self.init_snapshot.free_memory)}/"
+                    f"{gibibytes(self.init_snapshot.total_memory)} GiB) is less than "
                     f"desired GPU memory utilization "
                     f"({self.cache_config.gpu_memory_utilization}, "
-                    f"{GiB(self.requested_memory)} GiB)."
+                    f"{gibibytes(self.requested_memory)} GiB)."
                 )
         else:
             raise RuntimeError(f"Not support device type: {self.device_config.device}")
@@ -370,15 +371,18 @@ class QaicWorkerPyt(QaicWorker):
     @torch.inference_mode
     def determine_available_memory(self) -> int:
         """Profiles peak memory usage to determine how much can be used for KV cache."""
-        GiB = lambda b: b / GiB_bytes
+
+        def gibibytes(byte_count: int) -> float:
+            return byte_count / GiB_bytes
+
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
             self.model_runner.profile_run()
 
             msg = (
-                f"Initial free memory {GiB(self.init_snapshot.free_memory):.2f} "
-                f"GiB, reserved {GiB(kv_cache_memory_bytes):.2f} GiB memory for "
+                f"Initial free memory {gibibytes(self.init_snapshot.free_memory):.2f} "
+                f"GiB, reserved {gibibytes(kv_cache_memory_bytes):.2f} GiB memory for "
                 "KV Cache as specified by kv_cache_memory_bytes config and "
                 "skipped memory profiling. This does not respect the "
                 "gpu_memory_utilization config. Only use kv_cache_memory_bytes "
@@ -406,8 +410,8 @@ class QaicWorkerPyt(QaicWorker):
         free_gpu_memory = profile_result.after_profile.free_memory
         assert self.init_snapshot.free_memory > free_gpu_memory, (
             "Error in memory profiling. "
-            f"Initial free memory {GiB(self.init_snapshot.free_memory)} GiB, "
-            f"current free memory {GiB(free_gpu_memory)} GiB."
+            f"Initial free memory {gibibytes(self.init_snapshot.free_memory)} GiB, "
+            f"current free memory {gibibytes(free_gpu_memory)} GiB."
         )
         self.available_kv_cache_memory_bytes = (
             self.requested_memory - profile_result.non_kv_cache_memory
@@ -416,20 +420,20 @@ class QaicWorkerPyt(QaicWorker):
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
             "Initial free memory: %.2f GiB; Requested memory: %.2f (util), %.2f GiB",
-            GiB(self.init_snapshot.free_memory),
+            gibibytes(self.init_snapshot.free_memory),
             self.cache_config.gpu_memory_utilization,
-            GiB(self.requested_memory),
+            gibibytes(self.requested_memory),
         )
         logger.debug(
             "Free memory after profiling: %.2f GiB (total), %.2f GiB "
             "(within requested)",
-            GiB(free_gpu_memory),
-            GiB(free_gpu_memory - unrequested_memory),
+            gibibytes(free_gpu_memory),
+            gibibytes(free_gpu_memory - unrequested_memory),
         )
         logger.debug(profile_result)
         logger.info_once(
             "Available KV cache memory: %.2f GiB",
-            GiB(self.available_kv_cache_memory_bytes),
+            gibibytes(self.available_kv_cache_memory_bytes),
             scope="local",
         )
         gc.collect()
@@ -729,6 +733,7 @@ class QaicWorkerPyt(QaicWorker):
                     )
             # If profiler already initialized, restart profiling but keep
             # the original trace name from the first initialization.
+            assert self.profiler is not None
             self.profiler.start()
         else:
             if self.profiler is None:
