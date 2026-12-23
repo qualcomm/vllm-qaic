@@ -49,4 +49,10 @@ class QaicLMCacheConnectorV1(LMCacheConnectorV1):
         This prevents overwrites of paged KV buffer before saving done.
         Overrides parent to accept **kwargs, required for async scheduling.
         """
+        # MultiConnector binds child metadata before calling this without kwargs.
+        if (
+            self._lmcache_engine.is_async_kv_producer
+            and "connector_metadata" not in kwargs
+        ):
+            kwargs["connector_metadata"] = self._get_connector_metadata()
         self._lmcache_engine.wait_for_save(**kwargs)
