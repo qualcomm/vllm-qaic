@@ -2408,11 +2408,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
         self,
         kv_cache_config: KVCacheConfig,
     ) -> dict[str, torch.Tensor]:
-        if not getattr(self.model, "paged_attention", False):
-            raise RuntimeError(
-                "QAIC NIXL/Mooncake torch-view KV registration requires paged "
-                "attention. Non-paged KV registration is intentionally unsupported."
-            )
         decode_buff_map, binding_info, qpc_shapes, torch_dtype = (
             self._collect_qpc_kv_binding_info()
         )
