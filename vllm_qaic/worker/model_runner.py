@@ -67,48 +67,11 @@ except ImportError:
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm_qaic.model_loader.qaic import QaicCausalLM
     from vllm.v1.spec_decode.qaic_draft_model import QaicDraftModelProposer
-
+    from vllm_qaic.model_loader.qaic import QaicCausalLM
     from vllm_qaic.spec_decode.dflash_draft_model import QaicDFlashProposer
 
 logger = init_logger(__name__)
-
-
-class QaicPrefillBank:
-    """A prefill side guard to make sure during
-    nixl/mooncake transfer one request doesn't override the kv$ of another request"""
-
-    def __init__(self, num_blocks: int) -> None:
-        self.num_blocks = num_blocks
-        self.busy = [False] * num_blocks
-        self.owner: dict[str, int] = {}
-
-    def reserve(self, physical_block: int, req_id: str, drain) -> None:
-        # current req_id already has a physical block reserved
-        if (self.owner.get(req_id)) == physical_block:
-            return
-
-        while self.busy[physical_block]:
-            drain()
-            if not self.busy[physical_block]:
-                break
-            time.sleep(0.01)
-
-        # assign a physical block to current req_id
-        self.busy[physical_block] = True
-        self.owner[req_id] = physical_block
-
-    def mark_finished(self, req_ids) -> None:
-        """
-        Utility function to free physical blocks for all the prefill req_id for
-        which kv$ has been send
-        """
-        for req_id in req_ids:
-            physical_block = self.owner.pop(req_id)
-            if physical_block is None:
-                continue
-            self.busy[physical_block] = False
 
 
 class QaicExecuteModelState(NamedTuple):
@@ -241,6 +204,8 @@ class QaicAsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         # Disagg prefill: unblock the next batch early in sample_tokens() and
         # return a dummy sampler output since sampled tokens are not needed.
         if mr.is_async_kv_producer:
+            assert self._input_batch_req_ids is not None
+            assert self._input_batch_req_id_to_index is not None
             # 1. Wait for inference completion
             mr.complete_all_inf(
                 state.pending_prefill_exec_queue, state.num_decodes_executed
@@ -467,6 +432,36 @@ class QaicModelRunnerPyt(GPUModelRunner):
         return output
 
 
+class QaicPrefillBank:
+    """Guards Nixl-Pull connector from early kv$ release"""
+
+    def __init__(self, num_blocks: int) -> None:
+        self.busy = [False] * num_blocks
+        self.owner: dict[str, set[int]] = {}
+
+    def reserve(self, physical_blocks: list[int], req_id: str, drain) -> None:
+        if not physical_blocks:
+            return
+        owned_blocks = self.owner.setdefault(req_id, set())
+        for physical_block in physical_blocks:
+            if physical_block in owned_blocks:
+                continue
+            while self.busy[physical_block]:
+                drain()
+                if not self.busy[physical_block]:
+                    break
+            self.busy[physical_block] = True
+            owned_blocks.add(physical_block)
+
+    def mark_finished(self, req_ids) -> None:
+        for req_id in req_ids:
+            physical_blocks = self.owner.pop(req_id, None)
+            if physical_blocks is None:
+                continue
+            for physical_block in physical_blocks:
+                self.busy[physical_block] = False
+
+
 class QaicModelRunnerAoT(GPUModelRunner):
     """AoT (Ahead-of-Time) compiled model runner for QAIC.
 
@@ -517,6 +512,18 @@ class QaicModelRunnerAoT(GPUModelRunner):
         self.is_kv_consumer: bool = bool(
             vllm_config.kv_transfer_config
             and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+        )
+        # NIXL/Mooncake connector state; see _build_paged_torch_view_kv_caches.
+        self._paged_kv_cache_buffers: list[np.ndarray] = []
+        self._canon_by_idx: dict[int, torch.Tensor] = {}
+        self._qpc_plane_layout: list[tuple[int, int]] = []
+        self._kv_publish_pending_vids: np.ndarray | None = None
+        self.prefill_bank: QaicPrefillBank | None = None
+        self._pending_finished_sending: set[str] = set()
+        self._kv_connector_name: str | None = (
+            vllm_config.kv_transfer_config.kv_connector
+            if vllm_config.kv_transfer_config
+            else None
         )
         self.is_async_kv_producer: bool = self.is_kv_producer and bool(
             getattr(self, "use_async_scheduling", False)
@@ -604,16 +611,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
         self.kv_caches: list[list] = [
             [] for _ in range(vllm_config.scheduler_config.max_num_seqs)
         ]
-        self._kv_caches_by_physical_block: list[list] = []
-        # kv_cache_layers will be the one registered with nixl/Mooncake
-        self.kv_cache_layers: dict[str, torch.Tensor | list[torch.Tensor]] = {}
-        self.prefill_bank: QaicPrefillBank | None = None
-        self._pending_finished_sending: set[str] = set()
-        self._kv_connector_name: str | None = (
-            vllm_config.kv_transfer_config.kv_connector
-            if vllm_config.kv_transfer_config
-            else None
-        )
         self.num_decode_tokens = 0
         self.max_decode_tokens = compute_max_decode_tokens(self.speculative_config)
         # Variable-K methods compile K=0 and K=max. Draft-model needs K=0 only
@@ -1163,81 +1160,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
 
         yield
 
-    def kv_connector_no_forward(
-        self, scheduler_output: SchedulerOutput, vllm_config: VllmConfig
-    ) -> ModelRunnerOutput:
-        """
-        Need to override this function as the base class doesn't know of
-        our prefill bank in case Nixl/Mooncake is being used
-        """
-        with (
-            set_forward_context(None, vllm_config),
-            self.maybe_get_kv_connector_output(
-                scheduler_output,
-                wait_for_save=False,
-                # Async kv producers receive connector metadata
-                # when save_kv_layer is called. This path has no
-                # forward & saves immediately. so preserve the
-                # scheduler metadata here
-                connector_metadata=scheduler_output.kv_connector_metadata,
-            ) as kv_connector_output,
-        ):
-            pass
-        if self.prefill_bank is not None and kv_connector_output is not None:
-            self._merge_pending_finished_sending(kv_connector_output)
-            self.prefill_bank.mark_finished(kv_connector_output.finished_sending or ())
-
-        return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-
-    def _reserve_prefill_bank(
-        self,
-        physical_block_ids: np.ndarray,
-        req_ids: list[str],
-    ) -> None:
-        """
-        Reserve physical block ids for req_ids for NixlConnector:Pull mode
-        """
-        for qpc_slot, (physical_block_id, req_id) in enumerate(
-            zip(physical_block_ids, req_ids, strict=True)
-        ):
-            physical_block = int(physical_block_id) + 1
-            if self.prefill_bank is not None:
-                self.prefill_bank.reserve(
-                    physical_block, req_id, self._drain_prefill_bank
-                )
-            self.kv_caches[qpc_slot] = self._kv_caches_by_physical_block[physical_block]
-
-    def _drain_prefill_bank(self) -> None:
-        """
-        Utility function to drain/free the prefill bankk
-        """
-        if (
-            self.prefill_bank is None
-            or not self.is_kv_producer
-            or not has_kv_transfer_group()
-        ):
-            return
-        finished_sending, _ = get_kv_transfer_group().get_finished(set())
-        if not finished_sending:
-            return
-        # since we're marking a request as finished out of order of scheduler step
-        # let's store the request's metadata
-        self.prefill_bank.mark_finished(finished_sending)
-        self._pending_finished_sending.update(finished_sending)
-
-    def _merge_pending_finished_sending(
-        self,
-        kv_connector_output: KVConnectorOutput | None,
-    ) -> None:
-        if kv_connector_output is None or not self._pending_finished_sending:
-            return
-        if kv_connector_output.finished_sending is None:
-            kv_connector_output.finished_sending = set()
-        # Let vllm scheduiler to eliminate the resources for the prefill requests
-        # which we have marked as finished out of scheduler loop
-        kv_connector_output.finished_sending.update(self._pending_finished_sending)
-        self._pending_finished_sending.clear()
-
     def create_logits_np(self, batch_size, vocab_size, num_decode_tokens: int = 1):
         # Match the QPC logits output binding dtype (float16 for mxfp6/mxint8
         # models, float32 for full-precision). The read-back hidden_states are
@@ -1261,6 +1183,9 @@ class QaicModelRunnerAoT(GPUModelRunner):
         # kv_consumer runs decode on last prompt token as well
         if (num_decodes is not None and num_decodes > 0) or self.is_kv_consumer:
             self.model.complete_inf(self.model.decode_execObj_idx, False)  # type: ignore
+        if self._kv_publish_pending_vids is not None:
+            self._kv_staging_copy(self._kv_publish_pending_vids, to_canonical=True)
+            self._kv_publish_pending_vids = None
 
     def _compute_hidden_states_and_logits(
         self,
@@ -1324,13 +1249,15 @@ class QaicModelRunnerAoT(GPUModelRunner):
         else:
             if hidden_states_prefill is not None:
                 hidden_states = torch.from_numpy(hidden_states_prefill.squeeze(1))
-            elif self.max_decode_tokens > 1 and self.active_k > 0:
-                # SpD with K>0: already garbage-masked to 2D (signal_tokens, vocab)
-                hidden_states = torch.from_numpy(hidden_states_decode)
             else:
-                hidden_states = torch.from_numpy(
-                    hidden_states_decode[:num_decodes].squeeze(1)
-                )
+                assert hidden_states_decode is not None
+                if self.max_decode_tokens > 1 and self.active_k > 0:
+                    # SpD with K>0: already garbage-masked to 2D (signal_tokens, vocab)
+                    hidden_states = torch.from_numpy(hidden_states_decode)
+                else:
+                    hidden_states = torch.from_numpy(
+                        hidden_states_decode[:num_decodes].squeeze(1)
+                    )
         logits = self.model.compute_logits(hidden_states)  # type: ignore[has-type]
         return hidden_states, logits
 
@@ -1627,22 +1554,41 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     if not self.is_kv_consumer
                     else self.positions_np[:num_scheduled_tokens]
                 )
+            # Rows executed through the decode QPC; must match decode_input_ids.
+            # A kv_consumer runs every request through decode, including ones the
+            # reorder classifies as prefill (num_computed < num_prompt), so this
+            # cannot be self.num_decodes (that gave a (0, 4) block_table and
+            # _run_decode failed with "could not broadcast (0,4) into (1,4)").
+            num_decode_rows = self._num_decode_rows_to_pad(self.input_batch.num_reqs)
+            paged_kv = "block_table" in self.model.session.input_names
             decode_block_ids: np.ndarray = (
                 self.batch_indices[: self.num_decodes]
                 if not self.is_kv_consumer
                 else self.batch_indices[:num_scheduled_tokens]
             )
-            if "block_table" in self.model.session.input_names:
+            if paged_kv and self.is_kv_consumer:
+                # Paged KV: batch_index is the decode row and the KV location comes
+                # from block_table. batch_indices holds each request's first physical
+                # page, which is not a batch row (e.g. page 1 with batch size 1).
+                decode_block_ids = np.arange(num_decode_rows, dtype=np.int64)
+            if paged_kv:
+                # Match block-table rows to the decode inputs. A KV consumer runs
+                # every scheduled token through decode, including a request that
+                # vLLM's reorder puts in the short_extend bucket after a remote load.
+                num_decode_rows = decode_block_ids.shape[0]
                 decode_block_table: np.ndarray | None = self.block_table[
-                    : self.num_decodes
+                    :num_decode_rows
                 ]
-                decode_slot_ids: np.ndarray = self.slot_id[: self.num_decodes]
+                decode_slot_ids: np.ndarray | None = self.slot_id[:num_decode_rows]
             else:
                 decode_block_table, decode_slot_ids = None, None
 
             if self.max_decode_tokens > 1:
                 padding_mask = decode_input_ids == -1
-                if self.speculative_config.use_dflash():
+                if (
+                    self.speculative_config is not None
+                    and self.speculative_config.use_dflash()
+                ):
                     # Token-table padding may contain rejected or previous-request IDs.
                     query_positions = self.query_pos.np[: self.num_decode_tokens]
                     scheduled_tokens = cast(
@@ -1687,7 +1633,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 prefill_block_table: np.ndarray | None = self.block_table[
                     self.num_decodes : self.input_batch.num_reqs
                 ]
-                prefill_slot_ids: np.ndarray = self.slot_id[
+                prefill_slot_ids: np.ndarray | None = self.slot_id[
                     self.num_decodes : self.input_batch.num_reqs
                 ]
             else:
@@ -1703,6 +1649,10 @@ class QaicModelRunnerAoT(GPUModelRunner):
                 mm_kwargs_list = None
 
         native_kv_cache_info = self.native_kv_cache_info  # type: ignore[has-type]
+        if self._canon_by_idx:
+            self._kv_staging_copy(
+                self._kv_fetch_vids(scheduler_output), to_canonical=False
+            )
         with (
             set_forward_context(
                 None,
@@ -1732,7 +1682,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
             prefill_lora_ids = None
             if self.lora_config:
                 req_lora_mapping = self.input_batch.request_lora_mapping[:num_reqs]
-                decode_lora_ids = req_lora_mapping[: self.num_decodes].astype(np.int64)
+                decode_lora_ids = req_lora_mapping[:num_decode_rows].astype(np.int64)
                 prefill_lora_ids = req_lora_mapping[self.num_decodes :].astype(np.int64)
 
             _dflash_prefill = (
@@ -1775,8 +1725,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     len(prefill_req_ids),
                     dtype=prefill_block_ids.dtype,
                 )
-                if self._kv_connector_name == "NixlConnector":
-                    self._reserve_prefill_bank(prefill_block_ids, prefill_req_ids)
                 # Nixl:Pull uses QPC slots mapped to physical kv blocks
                 # QaicConnector retains the original block-index contract
                 prefill_batch_indices = (
@@ -1812,6 +1760,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
                             np.zeros((1, _pfl, _hidden_size), dtype=_hs_dtype)
                         )
                     tlm_prefill_hidden_chunks = self._tlm_prefill_hidden_chunks
+                prefill_req_ids = self.input_batch.req_ids[self.num_decodes : num_reqs]
+                prefill_reservation_ids = (
+                    prefill_block_table
+                    if prefill_block_table is not None
+                    else prefill_block_ids
+                )
+                self._reserve_prefill_bank(prefill_reservation_ids, prefill_req_ids)
                 pending_prefill_exec_queue = self.model(
                     input_ids=prefill_input_ids,
                     positions=prefill_positions,
@@ -1873,6 +1828,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
                     dflash_decode_hidden_buf=getattr(self, "_tlm_hidden_buf", None),
                     sampling_params=sampling_params_decode,
                 )
+            self._kv_publish_after_forward(scheduler_output)
         # mark the current request as finished with PrefillBank so that it's slots are
         # freed out of scheduler loop
         if self.prefill_bank is not None and kv_connector_output is not None:
@@ -2165,7 +2121,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
         # QPCs are compiled for a fixed K (the platform rejects dynamic SD).
         num_spec_tokens = spec_config.num_speculative_tokens
         if spec_config.method == "ngram":
-            draft_token_ids = self.drafter.propose(  # type: ignore[call-arg]
+            draft_token_ids = cast(Any, self.drafter).propose(
                 num_spec_tokens,
                 sampled_token_ids,
                 self.input_batch.num_tokens_no_spec,
@@ -2179,7 +2135,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
             self.input_batch.token_ids_cpu = token_ids_cpu_orig.astype(
                 np.int32, copy=False
             )
-            draft_token_ids = self.drafter.propose(  # type: ignore[call-arg]
+            draft_token_ids = cast(Any, self.drafter).propose(
                 num_spec_tokens,
                 self.input_batch,
                 sampled_token_ids,
@@ -2318,6 +2274,250 @@ class QaicModelRunnerAoT(GPUModelRunner):
             self.input_batch,
         )
 
+    def kv_connector_no_forward(
+        self,
+        scheduler_output: SchedulerOutput,
+        vllm_config: VllmConfig,
+    ) -> ModelRunnerOutput:
+        """Connector-only step without a forward pass.
+
+        Overrides the mixin version so the NIXL-Pull prefill bank is honored.
+        """
+        with (
+            set_forward_context(None, vllm_config),
+            self.maybe_get_kv_connector_output(
+                scheduler_output, wait_for_save=False
+            ) as kv_connector_output,
+        ):
+            pass
+
+        if self.prefill_bank is not None and kv_connector_output is not None:
+            self._merge_pending_finished_sending(kv_connector_output)
+            self.prefill_bank.mark_finished(kv_connector_output.finished_sending or ())
+
+        return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+
+    def _use_torch_view_kv_connector(self) -> bool:
+        return self._kv_connector_name in (
+            "NixlConnector",
+            "NixlPullConnector",
+            "NixlPushConnector",
+            "MooncakeConnector",
+            "MooncakeStoreConnector",
+        )
+
+    def _use_prefill_bank(self) -> bool:
+        return self._kv_connector_name == "NixlConnector" and self.is_kv_producer
+
+    @staticmethod
+    def _parse_kv_layer_idx(layer_name: str) -> int:
+        if layer_name.startswith("layer_"):
+            return int(layer_name.split("_", 1)[1])
+        for part in layer_name.replace(".", "_").split("_"):
+            if part.isdigit():
+                return int(part)
+        raise ValueError(f"cannot parse KV layer index from {layer_name!r}")
+
+    @staticmethod
+    def _qpc_attention_kv_idx(name: str) -> int | None:
+        if name.startswith("past_key"):
+            return 0
+        if name.startswith("past_value"):
+            return 1
+        return None
+
+    def _collect_qpc_kv_binding_info(
+        self,
+    ) -> tuple[
+        list[tuple[str, int]],
+        dict[str, tuple[int, int]],
+        dict[str, tuple[int, ...]],
+        torch.dtype | None,
+    ]:
+        decode_buffer_map = self.model.session.decode_buff_map
+        binding_info: dict[str, tuple[int, int]] = {}
+        qpc_shapes: dict[str, tuple[int, ...]] = {}
+        torch_dtype: torch.dtype | None = None
+
+        for name, _ in decode_buffer_map:
+            kv_idx = self._qpc_attention_kv_idx(name)
+            shape, np_dtype, _ = self.model.get_io_shape_and_dtype(name)
+            qpc_shape = tuple(shape)
+            if len(qpc_shape) != 4:
+                raise NotImplementedError(
+                    "QAIC NIXL/Mooncake does not support rank-3 KV caches"
+                )
+            if kv_idx is None:
+                raise NotImplementedError(f"Unexpected QPC KV buffer: {name}")
+            if torch_dtype is None:
+                torch_dtype = torch.from_numpy(np.empty(0, dtype=np_dtype)).dtype
+            layer_idx = self._parse_kv_layer_idx(name)
+            binding_info[name] = (layer_idx, kv_idx)
+            qpc_shapes[name] = qpc_shape
+        return decode_buffer_map, binding_info, qpc_shapes, torch_dtype
+
+    def _build_paged_torch_view_kv_caches(
+        self,
+        kv_cache_config: KVCacheConfig,
+        decode_buff_map: list[tuple[str, int]],
+        binding_info: dict[str, tuple[int, int]],
+        qpc_shapes: dict[str, tuple[int, ...]],
+        torch_dtype: torch.dtype,
+    ) -> dict[str, torch.Tensor]:
+        """Return the connector-facing KV tensors, keyed by vLLM layer name.
+
+        Connector side: one block-major tensor per layer, (num_blocks, 2, heads,
+        block, dim), so K and V of a block are adjacent.
+        QPC side: one contiguous plane per K/V buffer. _kv_staging_copy moves
+        data between the two.
+        """
+        num_blocks = int(kv_cache_config.num_blocks)  # includes null block 0
+
+        # QPC side, in binding order.
+        self._paged_kv_cache_buffers = [
+            torch.zeros(qpc_shapes[name], dtype=torch_dtype).numpy()
+            for name, _ in decode_buff_map
+        ]
+        self._qpc_plane_layout = [binding_info[name] for name, _ in decode_buff_map]
+
+        # Connector side: one tensor per layer index.
+        self._canon_by_idx = {}
+        for name, (layer_idx, _) in binding_info.items():
+            if layer_idx not in self._canon_by_idx:
+                page_shape = qpc_shapes[name][1:]
+                self._canon_by_idx[layer_idx] = torch.zeros(
+                    (num_blocks, 2, *page_shape), dtype=torch_dtype
+                )
+
+        # Connector registration is keyed by vLLM layer name.
+        kv_cache_layers: dict[str, torch.Tensor] = {}
+        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+            for layer_name in kv_cache_tensor.layers:
+                layer_idx = self._parse_kv_layer_idx(layer_name)
+                if layer_idx in self._canon_by_idx:
+                    kv_cache_layers[layer_name] = self._canon_by_idx[layer_idx]
+
+        # Every physical block id refers to the same QPC buffer list.
+        self.kv_caches = [self._paged_kv_cache_buffers] * num_blocks
+        self.prefill_bank = (
+            QaicPrefillBank(2 * num_blocks + 1) if self._use_prefill_bank() else None
+        )
+        return kv_cache_layers
+
+    def _build_torch_view_kv_caches(
+        self,
+        kv_cache_config: KVCacheConfig,
+    ) -> dict[str, torch.Tensor]:
+        decode_buff_map, binding_info, qpc_shapes, torch_dtype = (
+            self._collect_qpc_kv_binding_info()
+        )
+        return self._build_paged_torch_view_kv_caches(
+            kv_cache_config, decode_buff_map, binding_info, qpc_shapes, torch_dtype
+        )
+
+    def _kv_staging_copy(self, vids: np.ndarray | None, to_canonical: bool) -> None:
+        """Copy vLLM block ids between QPC planes and canonical tensors.
+
+        vLLM block id ``v`` is canonical row ``v``; the QPC row is ``v - 1``
+        (the null block 0 is not in the QPC, matching ``block_table - 1``).
+        """
+        if not self._canon_by_idx or vids is None or vids.size == 0:
+            return
+        vid_t = torch.from_numpy(np.asarray(vids, dtype=np.int64))
+        row_t = vid_t - 1
+        for plane, (layer_idx, kv_idx) in zip(
+            self._paged_kv_cache_buffers, self._qpc_plane_layout, strict=True
+        ):
+            canon = self._canon_by_idx[layer_idx]
+            qpc = torch.from_numpy(plane)
+            if to_canonical:
+                canon[vid_t, kv_idx] = qpc[row_t]
+            else:
+                qpc[row_t] = canon[vid_t, kv_idx]
+
+    def _kv_publish_vids(self, scheduler_output: SchedulerOutput) -> np.ndarray:
+        """Block ids written by this step (blocks covering the newly computed
+        tokens)."""
+        bs = self.cache_config.block_size
+        block_table = self.input_batch.block_table[0].get_numpy_array()
+        chunks = []
+        for req_id, n in scheduler_output.num_scheduled_tokens.items():
+            idx = self.input_batch.req_id_to_index.get(req_id)
+            if idx is None or n <= 0:
+                continue
+            start = int(self.input_batch.num_computed_tokens_cpu[idx])
+            chunks.append(block_table[idx, start // bs : (start + n - 1) // bs + 1])
+        if not chunks:
+            return np.empty(0, dtype=np.int64)
+        vids = np.concatenate(chunks)
+        return np.unique(vids[vids > 0]).astype(np.int64)
+
+    def _kv_fetch_vids(self, scheduler_output: SchedulerOutput) -> np.ndarray:
+        """Block ids of newly scheduled requests that already have computed tokens.
+
+        These blocks were loaded by the connector (remote KV) or are local
+        prefix-cache hits; in both cases the canonical copy is current.
+        """
+        bs = self.cache_config.block_size
+        ids: list[int] = []
+        for new_req in scheduler_output.scheduled_new_reqs:
+            nct = int(new_req.num_computed_tokens)
+            if nct <= 0 or not new_req.block_ids:
+                continue
+            ids.extend(new_req.block_ids[0][: -(-nct // bs)])
+        vids = np.asarray(ids, dtype=np.int64)
+        return np.unique(vids[vids > 0])
+
+    def _kv_publish_after_forward(self, scheduler_output: SchedulerOutput) -> None:
+        if not self._canon_by_idx:
+            return
+        vids = self._kv_publish_vids(scheduler_output)
+        if self.use_async_scheduling:
+            # QPC completion is deferred; publish in complete_all_inf().
+            self._kv_publish_pending_vids = vids
+        else:
+            # Sync mode: the QPC calls above have already completed.
+            self._kv_staging_copy(vids, to_canonical=True)
+
+    def _reserve_prefill_bank(self, block_ids: np.ndarray, req_ids: list[str]) -> None:
+        if not self._use_prefill_bank() or block_ids.size == 0:
+            return
+        if len(req_ids) != block_ids.shape[0]:
+            raise RuntimeError(
+                "QAIC prefill bank needs one request id per prefill slot: "
+                f"num_req_ids={len(req_ids)}, num_slots={block_ids.shape[0]}"
+            )
+        # Paged mode only: the builder rejects non-paged NIXL/Mooncake configs.
+        for row, req_id in zip(block_ids, req_ids, strict=True):
+            physical_blocks = (np.unique(row[row >= 0]) + 1).astype(np.int64)
+            if self.prefill_bank is not None:
+                self.prefill_bank.reserve(
+                    physical_blocks.tolist(), req_id, self._drain_prefill_bank
+                )
+
+    def _drain_prefill_bank(self) -> None:
+        if (
+            self.prefill_bank is None
+            or not self.is_kv_producer
+            or not has_kv_transfer_group()
+        ):
+            return
+        finished_sending, _ = get_kv_transfer_group().get_finished(set())
+        if not finished_sending:
+            return
+        self.prefill_bank.mark_finished(finished_sending)
+        self._pending_finished_sending.update(finished_sending)
+
+    def _merge_pending_finished_sending(
+        self, kv_connector_output: KVConnectorOutput | None
+    ) -> None:
+        if kv_connector_output is None or not self._pending_finished_sending:
+            return
+        if kv_connector_output.finished_sending is None:
+            kv_connector_output.finished_sending = set()
+        kv_connector_output.finished_sending.update(self._pending_finished_sending)
+        self._pending_finished_sending.clear()
+
     def _qaic_dummy_run(self) -> None:
         if self.is_pooling_model:
             # TODO: check if pooler dummy run can be added
@@ -2331,10 +2531,13 @@ class QaicModelRunnerAoT(GPUModelRunner):
             return
 
         is_cohere_asr = self.model.config.model_type == "cohere_asr"
+        decoder_start_token_id = None
         if is_cohere_asr:
             decoder_start_token_id = self.model.config.decoder_start_token_id
             if decoder_start_token_id is None:
                 decoder_start_token_id = self.model.config.bos_token_id
+            if decoder_start_token_id is None:
+                raise ValueError("Cohere ASR requires a decoder or BOS start token ID.")
 
         # Decode (SpD-aware: allocate max_decode_tokens per request)
         decode_bsz = self.model.decode_bsz
@@ -2371,19 +2574,19 @@ class QaicModelRunnerAoT(GPUModelRunner):
         decode_logits = self.create_logits_np(
             self.model.decode_bsz, self.model.vocab_size, self.max_decode_tokens
         )
-        decode_inputs = dict(
-            input_ids=decode_input_ids,
-            positions=decode_positions,
-            batch_indices=decode_block_ids,
-            lora_ids=decode_lora_ids,
-            is_prompt=False,
-            logits=decode_logits,
-            mm_kwargs_list=decode_mm_kwargs_list,
-            dflash_decode_hidden_buf=getattr(self, "_tlm_hidden_buf", None),
-            sampling_params=decode_sampling_params,
-            block_table=decode_block_table,
-            slot_id=decode_slot_ids,
-        )
+        decode_inputs = {
+            "input_ids": decode_input_ids,
+            "positions": decode_positions,
+            "batch_indices": decode_block_ids,
+            "lora_ids": decode_lora_ids,
+            "is_prompt": False,
+            "logits": decode_logits,
+            "mm_kwargs_list": decode_mm_kwargs_list,
+            "dflash_decode_hidden_buf": getattr(self, "_tlm_hidden_buf", None),
+            "sampling_params": decode_sampling_params,
+            "block_table": decode_block_table,
+            "slot_id": decode_slot_ids,
+        }
         if not is_cohere_asr:
             self.model(**decode_inputs)
 
@@ -2479,6 +2682,7 @@ class QaicModelRunnerAoT(GPUModelRunner):
 
         if req_ids is None:
             req_ids = self.input_batch.req_ids
+        assert req_ids is not None
 
         for req_id in req_ids:
             mm_embeds_req: list[torch.Tensor] = []
@@ -2603,122 +2807,6 @@ class QaicModelRunnerAoT(GPUModelRunner):
 
         return tuple(tasks)
 
-    def _uses_torch_view_kv_connector(self) -> bool:
-        return self._kv_connector_name in (
-            "NixlConnector",
-            "MooncakeConnector",
-            "NixlPushConnector",
-        )
-
-    def _uses_prefill_bank(self) -> bool:
-        # Only producers need to wait for remote KV sends before reusing blocks
-        # for Nixl:PULL mode.
-        return self._kv_connector_name == "NixlConnector" and self.is_kv_producer
-
-    @staticmethod
-    def _parse_kv_layer_idx(layer_name: str) -> int:
-        for part in layer_name.replace(".", "_").split("_"):
-            if part.isdigit():
-                return int(part)
-        raise ValueError(f"Unable to parse KV layer index from {layer_name}")
-
-    def _collect_qpc_kv_binding_info(
-        self,
-    ) -> tuple[list[tuple[int, int, tuple[int, ...], int]], torch.dtype | None]:
-        decode_buff_map = self.model.session.decode_buff_map
-        view_specs = []
-        torch_dtype: torch.dtype | None = None
-        for name, _ in decode_buff_map:
-            layer_idx = self._parse_kv_layer_idx(name)
-
-            if not name.startswith(("past_key", "past_value")):
-                raise NotImplementedError(
-                    "QAIC KV views currently support FullAttentionSpec only: "
-                    f"unsupported binding {name}"
-                )
-            shape, np_dtype, _ = self.model.get_io_shape_and_dtype(name)
-            qpc_shape = tuple(shape)
-            if torch_dtype is None:
-                torch_dtype = torch.from_numpy(np.empty(0, dtype=np_dtype)).dtype
-
-            kv_idx = 0 if name.startswith("past_key") else 1
-            view_specs.append(
-                (layer_idx, kv_idx, qpc_shape, int(np.prod(qpc_shape[1:])))
-            )
-        return view_specs, torch_dtype
-
-    def _build_torch_view_kv_caches(
-        self,
-        kv_cache_config: KVCacheConfig,
-    ) -> dict[str, torch.Tensor | list[torch.Tensor]]:
-        num_blocks = int(kv_cache_config.num_blocks)
-        if num_blocks <= 1:
-            raise RuntimeError(
-                "QAIC NIXL KV cache needs at least one null block and one data block."
-            )
-
-        view_specs, torch_dtype = self._collect_qpc_kv_binding_info()
-
-        dtype_size = (
-            torch.tensor([], dtype=torch_dtype).element_size()
-            if torch_dtype is not None
-            else None
-        )
-        layer_tensors: dict[int, torch.Tensor] = {}
-        kv_cache_layers: dict[str, torch.Tensor | list[torch.Tensor]] = {}
-
-        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-            if dtype_size is None:
-                continue
-            flat_kv_payload = kv_cache_tensor.size // dtype_size // num_blocks // 2
-
-            # vLLM 0.30 represents the layer covered by a KV cache
-            # allocation in layers. Older KVCacheTensor used "shared_by"
-            # for this field
-            layer_names = kv_cache_tensor.layers
-
-            for layer_name in layer_names:
-                # layer_name : layers.{integer}; the dotted numeric
-                # component is required by connectors that extract layer IDs.
-                layer_idx = self._parse_kv_layer_idx(layer_name)
-                layer_tensors.setdefault(
-                    layer_idx,
-                    torch.empty((2, num_blocks, flat_kv_payload), dtype=torch_dtype),
-                )
-                # The QAIC execution view is indexed as [KV, block, ...],
-                # # while NIXL interprets dimension 0 as the block dimension.
-                # Register a transposed view with NIXL without changing the
-                # QAIC-facing tensor used below.
-                kv_cache_layers[layer_name] = layer_tensors[layer_idx].transpose(0, 1)
-
-        if not layer_tensors:
-            raise RuntimeError("No KV cache layers found for NIXL registration.")
-
-        self.kv_caches = [[] for _ in range(self.scheduler_config.max_num_seqs)]
-        self._kv_caches_by_physical_block = [[] for _ in range(num_blocks)]
-        for physical_block in range(num_blocks):
-            self._kv_caches_by_physical_block[physical_block] = [
-                layer_tensors[layer_idx][kv_idx, physical_block, :qpc_payload]
-                .reshape((1, *qpc_shape[1:]))
-                .numpy()
-                for layer_idx, kv_idx, qpc_shape, qpc_payload in view_specs
-            ]
-
-        for qpc_slot in range(self.scheduler_config.max_num_seqs):
-            physical_block = qpc_slot + 1
-            if physical_block >= num_blocks:
-                raise RuntimeError(
-                    "Not enough vLLM KV blocks to map QAIC slot to non-null block: "
-                    f"qpc_slot={qpc_slot}, num_blocks={num_blocks}"
-                )
-            self.kv_caches[qpc_slot] = self._kv_caches_by_physical_block[physical_block]
-
-        self.prefill_bank = (
-            QaicPrefillBank(2 * num_blocks) if self._uses_prefill_bank() else None
-        )
-
-        return kv_cache_layers
-
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -2728,12 +2816,15 @@ class QaicModelRunnerAoT(GPUModelRunner):
         """
         self.kv_cache_config = kv_cache_config
         if has_kv_transfer_group():
-            if self._uses_torch_view_kv_connector():
-                # use torch view kv cache as we are using Nixl/Mooncake
-                self.kv_cache_layers = self._build_torch_view_kv_caches(kv_cache_config)
-                get_kv_transfer_group().register_kv_caches(self.kv_cache_layers)
+            if self._use_torch_view_kv_connector():
+                kv_cache_layers = self._build_torch_view_kv_caches(kv_cache_config)
+                get_kv_transfer_group().register_kv_caches(kv_cache_layers)
             else:
-                get_kv_transfer_group().register_kv_caches(self.kv_caches)
+                # The transfer mailbox is indexed by physical KV block id - 1
+                # (see connector.start_load_kv), so it must cover the whole block
+                # pool, not just max_num_seqs. Resize it in place: the connector
+                # keeps a reference to this list.
+                self.kv_caches[:] = [[] for _ in range(kv_cache_config.num_blocks)]
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """

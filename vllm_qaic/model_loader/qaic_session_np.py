@@ -10,8 +10,8 @@ from queue import Queue
 from typing import Any
 
 import numpy as np
-import torch
 import regex as re
+import torch
 
 from vllm_qaic.logger import init_logger
 from vllm_qaic.utils.qaic_utils import (
@@ -567,7 +567,7 @@ class QAICInferenceSession:
         return buffer_idx_to_buffer
 
     def extract_outputs(self, input_dict):
-        output_dict = dict()
+        output_dict = {}
         for bufname in self.output_names:
             if bufname in input_dict:
                 output_dict[bufname] = input_dict[bufname]
@@ -785,17 +785,23 @@ class QAICInferenceSession:
             ):
                 # Bind actual output sizes as well as the input sizes on Decode.
                 slicing_spec_handle = self.build_slicing_spec_handle_from_buffers(
-                    dict(
-                        zip(
-                            (name for name, _ in buff_map),
-                            kv_cache_buffers,
-                            strict=True,
+                    {
+                        name: buffer
+                        for (name, _), buffer in zip(
+                            buff_map, kv_cache_buffers, strict=True
                         )
-                    )
+                    }
                 )
+            # Paged KV buffers are whole per-layer planes (one row per block), so
+            # they are not indexed by batch slot.
+            kv_slice = (
+                0
+                if self._has_full_paged_kv_buffers(kv_cache_buffers)
+                else batch_index % self.full_batch_size
+            )
             self.set_data_for_kv_handoff(
                 kv_cache_buffers,
-                [("batch_index", batch_index % self.full_batch_size), ("ctx_start", 0)],
+                [("batch_index", kv_slice), ("ctx_start", 0)],
                 buff_map,
                 exec_obj_idx,
                 slicing_spec_handle=slicing_spec_handle,
@@ -818,6 +824,14 @@ class QAICInferenceSession:
         ), "Failed to enqueue"
 
         return exec_obj_idx
+
+    def _has_full_paged_kv_buffers(self, kv_cache_buffers) -> bool:
+        if not isinstance(kv_cache_buffers, list):
+            return False
+        return any(
+            isinstance(buffer, np.ndarray) and buffer.ndim > 0 and buffer.shape[0] > 1
+            for buffer in kv_cache_buffers
+        )
 
     def complete_inf(self, index: int, is_prefill: bool):
         if self.execObj[index].waitForCompletion() != qaicrt.QStatus.QS_SUCCESS:
